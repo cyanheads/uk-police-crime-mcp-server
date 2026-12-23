@@ -21,7 +21,7 @@ const MAX_INPUT_CHARACTERS = 128_000;
 const LOOKUPS_IN_FLIGHT = 4;
 
 const DATA_NOTE =
-  'Police outcomes only — court results are not published. Locations are anonymised map points, not crime sites. A crime returned here is the record data.police.uk holds for the id; for Northern Ireland ids it can differ from the record that carried the id, so compare category and month.';
+  'Police outcomes only — court results are not published. Locations are anonymised map points, not crime sites. data.police.uk can publish more than one crime under one persistent_id (or resolve an id to a different record) and returns only one history here, so compare the returned id, category, and month against the crime you meant.';
 
 /**
  * Accepts one string or a list: every string is split on commas and

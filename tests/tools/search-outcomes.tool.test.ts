@@ -24,6 +24,7 @@ import { describe, expect, it } from 'vitest';
 import type { z } from 'zod';
 import { searchOutcomesTool } from '@/mcp-server/tools/definitions/search-outcomes.tool.js';
 import { ATTRIBUTION } from '@/mcp-server/tools/shared-schemas.js';
+import { outcomesQuery } from '@/services/police-api/area.js';
 import { coverageNotes } from '@/services/police-api/known-gaps.js';
 import {
   areaOutcomeRecord,
@@ -48,6 +49,12 @@ import {
 import { manyOutcomes, outcomeFor } from '../fixtures/police-api-upstream-w3.js';
 import { quoteRunOns } from '../fixtures/quote-run-ons.js';
 import { settle, useToolHarness } from '../fixtures/service-harness.js';
+import {
+  BRISTOL_MULTI_OUTCOME_SAME_CRIME_PID,
+  BRISTOL_SHOPLIFTING_SHARED_PID,
+  BRISTOL_SHOPLIFTING_UNIQUE_PID,
+  bristolSameCrimeOutcomesBody,
+} from '../fixtures/shared-persistent-ids.js';
 
 type Input = z.input<typeof searchOutcomesTool.input>;
 type Output = z.output<typeof searchOutcomesTool.output> & {
@@ -166,7 +173,9 @@ describe('ukcrime_search_outcomes', () => {
     });
 
     it('writes each outcome in wire shape: code, name, outcome month and the crime with its persistent_id and location', async () => {
-      pointRoutes();
+      pointRoutes([
+        areaOutcomeRecord({ crime: crimeRecord({ id: 100_000_080, month: '2026-07' }) }),
+      ]);
       const [first] = data(await call({ ...POINT })).outcomes;
       expect(first).toEqual({
         code: 'under-investigation',
@@ -2478,6 +2487,171 @@ describe('ukcrime_search_outcomes', () => {
       expect(h.upstream.count('/crimes-street-dates')).toBe(1);
       expect(h.upstream.count('/crime-categories')).toBe(1);
       expect(h.upstream.count('/outcomes-at-location')).toBe(2);
+    });
+  });
+
+  describe('persistent_id_shared', () => {
+    it('never flags multiple outcome rows for the same crime.id (real Bristol 132050225 x4 capture)', async () => {
+      pointRoutes(bristolSameCrimeOutcomesBody());
+      const result = await call({ ...POINT, month: '2026-04' });
+      const out = data(result);
+      expect(out.total).toBe(5);
+      const multiRows = out.outcomes.filter((o) => o.crime.id === '132050225');
+      expect(multiRows).toHaveLength(4);
+      for (const row of multiRows) {
+        expect(row.crime.persistent_id).toBe(BRISTOL_MULTI_OUTCOME_SAME_CRIME_PID);
+        expect('persistent_id_shared' in row.crime).toBe(false);
+      }
+      // Lone 134798144 in this set has no second distinct crime.id here, so also omitted.
+      const lone = out.outcomes.find((o) => o.crime.id === '134798144');
+      expect(lone?.crime.persistent_id).toBe(BRISTOL_SHOPLIFTING_SHARED_PID);
+      expect('persistent_id_shared' in (lone?.crime ?? {})).toBe(false);
+      expect(text(result)).not.toContain('(shared)');
+    });
+
+    it('flags outcomes[].crime.persistent_id_shared when >= 2 distinct crime ids share a persistent_id (case-insensitive), before local filters and paging, and renders (shared)', async () => {
+      const champion = wireLocation(
+        2_279_440,
+        'On or near Champion Square',
+        '51.457900',
+        '-2.583168',
+      );
+      const tucker = wireLocation(2_279_437, 'On or near Tucker Street', '51.458521', '-2.583090');
+      pointRoutes([
+        // 4 rows for same crime.id (must NOT be flagged)
+        ...bristolSameCrimeOutcomesBody().slice(0, 4),
+        // 2 distinct crime.ids sharing BRISTOL_SHOPLIFTING_SHARED_PID (mixed case), different categories/outcomes/streets
+        areaOutcomeRecord({
+          category: { code: 'status-update-unavailable', name: 'Status update unavailable' },
+          date: '2026-08',
+          crime: crimeRecord({
+            id: 134_798_143,
+            category: 'burglary',
+            month: '2026-04',
+            location: champion,
+            persistent_id: BRISTOL_SHOPLIFTING_SHARED_PID,
+          }),
+        }),
+        areaOutcomeRecord({
+          category: { code: 'court-result-unavailable', name: 'Court result unavailable' },
+          date: '2026-10',
+          crime: crimeRecord({
+            id: 134_798_144,
+            category: 'shoplifting',
+            month: '2026-04',
+            location: tucker,
+            persistent_id: BRISTOL_SHOPLIFTING_SHARED_PID.toUpperCase(),
+          }),
+        }),
+        // Unique persistent_id and absent persistent_id (must NOT be flagged)
+        areaOutcomeRecord({
+          crime: crimeRecord({
+            id: 134_787_049,
+            category: 'shoplifting',
+            month: '2026-04',
+            location: tucker,
+            persistent_id: BRISTOL_SHOPLIFTING_UNIQUE_PID,
+          }),
+        }),
+        areaOutcomeRecord({
+          crime: crimeRecord({
+            id: 134_787_050,
+            category: 'shoplifting',
+            month: '2026-04',
+            location: tucker,
+            persistent_id: '',
+          }),
+        }),
+      ]);
+
+      // Unfiltered call
+      const full = await call({ ...POINT, month: '2026-04' });
+      const fullOut = data(full);
+      expect(
+        fullOut.outcomes.find((o) => o.crime.id === '134798143')?.crime.persistent_id_shared,
+      ).toBe(true);
+      expect(
+        fullOut.outcomes.find((o) => o.crime.id === '134798144')?.crime.persistent_id_shared,
+      ).toBe(true);
+      expect(
+        'persistent_id_shared' in
+          (fullOut.outcomes.find((o) => o.crime.id === '134787049')?.crime ?? {}),
+      ).toBe(false);
+      expect(
+        'persistent_id_shared' in
+          (fullOut.outcomes.find((o) => o.crime.id === '134787050')?.crime ?? {}),
+      ).toBe(false);
+      expect(
+        fullOut.outcomes
+          .filter((o) => o.crime.id === '132050225')
+          .every((o) => !('persistent_id_shared' in o.crime)),
+      ).toBe(true);
+      const rendered = text(full);
+      expect(rendered).toContain(`persistent_id ${BRISTOL_SHOPLIFTING_SHARED_PID} (shared)`);
+      expect(rendered).toContain(
+        `persistent_id ${BRISTOL_SHOPLIFTING_SHARED_PID.toUpperCase()} (shared)`,
+      );
+      expect(rendered).toContain(`persistent_id ${BRISTOL_SHOPLIFTING_UNIQUE_PID}\n`);
+
+      // Local category filter leaving only shoplifting 134798144 still flags it
+      const byCategory = data(await call({ ...POINT, month: '2026-04', category: 'shoplifting' }));
+      expect(
+        byCategory.outcomes.find((o) => o.crime.id === '134798144')?.crime.persistent_id_shared,
+      ).toBe(true);
+
+      // Local outcome + street_name_contains leaving only 134798144 still flags it
+      const byBoth = await call({
+        ...POINT,
+        month: '2026-04',
+        outcome: 'court-result-unavailable',
+        street_name_contains: 'Tucker',
+      });
+      expect(data(byBoth).outcomes.map((o) => o.crime.id)).toEqual(['134798144']);
+      expect(data(byBoth).outcomes[0]?.crime.persistent_id_shared).toBe(true);
+      expect(text(byBoth)).toContain(
+        `persistent_id ${BRISTOL_SHOPLIFTING_SHARED_PID.toUpperCase()} (shared)`,
+      );
+
+      // Offset past end returns empty page cleanly
+      expect(data(await call({ ...POINT, month: '2026-04', offset: 99 })).outcomes).toEqual([]);
+      expect(h.upstream.count('/outcomes-at-location')).toBe(1);
+    });
+
+    it('never mutates cached OutcomeRecord or nested crime objects', async () => {
+      pointRoutes([
+        areaOutcomeRecord({
+          crime: crimeRecord({
+            id: 800_001,
+            month: '2026-04',
+            persistent_id: BRISTOL_SHOPLIFTING_SHARED_PID,
+          }),
+        }),
+        areaOutcomeRecord({
+          crime: crimeRecord({
+            id: 800_002,
+            month: '2026-04',
+            persistent_id: BRISTOL_SHOPLIFTING_SHARED_PID,
+          }),
+        }),
+      ]);
+      const cached = await settle(
+        h.service.queryArea(
+          outcomesQuery({ kind: 'point', lat: LAT, lng: LNG }, '2026-04'),
+          createMockContext(),
+          h.service.openBudget(),
+        ),
+      );
+      if (cached.kind !== 'found') throw new Error('expected cached outcomes');
+      for (const record of cached.value) {
+        Object.freeze(record);
+        Object.freeze(record.crime);
+      }
+
+      const out = data(await call({ ...POINT, month: '2026-04' }));
+      expect(out.outcomes.every((o) => o.crime.persistent_id_shared === true)).toBe(true);
+      for (const record of cached.value) {
+        expect('persistent_id_shared' in record.crime).toBe(false);
+      }
     });
   });
 });

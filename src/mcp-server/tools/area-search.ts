@@ -800,6 +800,27 @@ export function pageOf<T>(
   return end < records.length ? { rows, nextOffset: end } : { rows };
 }
 
+/**
+ * The lower-cased `persistent_id`s carried by at least two distinct crime `id`s
+ * across `crimes`. Absent or blank `persistent_id`s are ignored, and multiple
+ * entries for the same `crime.id` (such as several outcomes for one crime) do
+ * not count as shared.
+ */
+export function sharedPersistentIds(
+  crimes: Iterable<{ readonly id: string; readonly persistent_id?: string | undefined }>,
+): ReadonlySet<string> {
+  const firstId = new Map<string, string>();
+  const shared = new Set<string>();
+  for (const crime of crimes) {
+    const pid = crime.persistent_id?.trim().toLowerCase();
+    if (!pid) continue;
+    const seen = firstId.get(pid);
+    if (seen === undefined) firstId.set(pid, crime.id);
+    else if (seen !== crime.id) shared.add(pid);
+  }
+  return shared;
+}
+
 // --- Notice fragments ------------------------------------------------------------
 
 /** `month` was omitted and the latest published month searched, or a range ending at it. */

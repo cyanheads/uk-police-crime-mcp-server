@@ -4,7 +4,7 @@ description: Gates and workflows for the ukcrime_* tools (data.police.uk street 
 license: Apache-2.0
 metadata:
   author: cyanheads
-  version: "1.1"
+  version: "1.2"
 ---
 
 ## Scope
@@ -20,7 +20,7 @@ Not for: Police Scotland crime, anything before the 36-month window, court verdi
 | Force id (`cumbria`, `btp`) | `ukcrime_list_reference` forces; `located_force` in a point or location search's area echo (absent when that lookup failed, which the notice says, or when a location returned no records); `ukcrime_find_neighbourhood` | Every `force` input; names such as "Dyfed-Powys Police" also resolve |
 | Neighbourhood id (`LOCC2KES`, `NC04`) | `ukcrime_find_neighbourhood` for a point; `located_neighbourhood` in a point or location search's echo; `ukcrime_list_reference` neighbourhoods with a name filter | Area `neighbourhood` on the three searches, and `ukcrime_find_neighbourhood` by id. Case is forgiven when only one id matches |
 | `location_id` | `location.location_id` on any crime, outcome or stop record; `top_locations` in crime results | Area `location` on all three searches, for any month in the window |
-| `persistent_id` (64 hex characters) | Crime records from `ukcrime_search_crimes`, and the crime inside each `ukcrime_search_outcomes` row | `ukcrime_get_crime_outcomes`. The numeric `id` is rejected. Anti-social behaviour records never carry one, and British Transport Police crimes (location type `BTP`) can lack one too |
+| `persistent_id` (64 hex characters) | Crime records from `ukcrime_search_crimes`, and the crime inside each `ukcrime_search_outcomes` row | `ukcrime_get_crime_outcomes`. The numeric `id` is rejected. Anti-social behaviour records never carry one, and British Transport Police crimes (location type `BTP`) can lack one too. data.police.uk can publish more than one crime under one `persistent_id` (or resolve an id to a different record) and returns only one history; `persistent_id_shared: true` flags ids shared within the fetched set, though sharing outside it cannot be seen, so compare the returned `id`, category, and month against the crime you meant |
 
 ## Gates
 

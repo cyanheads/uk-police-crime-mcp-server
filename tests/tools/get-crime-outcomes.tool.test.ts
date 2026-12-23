@@ -48,6 +48,10 @@ import {
 } from '../fixtures/police-api-upstream-w3.js';
 import { quoteRunOns } from '../fixtures/quote-run-ons.js';
 import { settle, useToolHarness } from '../fixtures/service-harness.js';
+import {
+  BRISTOL_SHOPLIFTING_SHARED_PID,
+  bristolOutcomesForSharedPidBody,
+} from '../fixtures/shared-persistent-ids.js';
 
 type Input = z.input<typeof getCrimeOutcomesTool.input>;
 type Output = z.output<typeof getCrimeOutcomesTool.output> & {
@@ -90,7 +94,7 @@ const FAILED_GUIDANCE = (n: number) =>
 const REMAINING_GUIDANCE = (n: number) =>
   `This call left ${n} of these ids unprocessed; call ukcrime_get_crime_outcomes again with remaining_ids as persistent_ids.`;
 const DATA_NOTE =
-  'Police outcomes only — court results are not published. Locations are anonymised map points, not crime sites. A crime returned here is the record data.police.uk holds for the id; for Northern Ireland ids it can differ from the record that carried the id, so compare category and month.';
+  'Police outcomes only — court results are not published. Locations are anonymised map points, not crime sites. data.police.uk can publish more than one crime under one persistent_id (or resolve an id to a different record) and returns only one history here, so compare the returned id, category, and month against the crime you meant.';
 
 describe('ukcrime_get_crime_outcomes', () => {
   // Only /outcomes-for-crime is ever called; an unrouted request fails the test.
@@ -1189,6 +1193,21 @@ describe('ukcrime_get_crime_outcomes', () => {
       for (const line of rendered.split('\n').filter((l) => /52\.63, -1\.13/.test(l))) {
         expect(line).toContain('anonymised map point');
       }
+    });
+
+    it('generalizes data_note across all forces on both surfaces for a real shared persistent_id lookup', async () => {
+      h.upstream.route(
+        'GET',
+        pathOf(BRISTOL_SHOPLIFTING_SHARED_PID),
+        jsonOk(bristolOutcomesForSharedPidBody()),
+      );
+      const result = await call({ persistent_ids: [BRISTOL_SHOPLIFTING_SHARED_PID] });
+      const out = data(result);
+      expect(out.crimes[0]?.id).toBe('134798143');
+      expect(out.data_note).toBe(DATA_NOTE);
+      expect(out.data_note).not.toContain('Northern Ireland');
+      expect(out.data_note).toContain('id, category, and month');
+      expect(text(result)).toContain(`**Data note:** \`${DATA_NOTE}\``);
     });
   });
 });

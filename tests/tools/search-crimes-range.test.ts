@@ -36,6 +36,10 @@ import {
 } from '../fixtures/police-api-upstream.js';
 import { delayed, trackInFlight } from '../fixtures/police-api-upstream-w3.js';
 import { settle, useToolHarness } from '../fixtures/service-harness.js';
+import {
+  BRISTOL_SHOPLIFTING_SHARED_PID,
+  BRISTOL_SHOPLIFTING_UNIQUE_PID,
+} from '../fixtures/shared-persistent-ids.js';
 
 type Input = z.input<typeof searchCrimesTool.input>;
 type Output = z.output<typeof searchCrimesTool.output> & { notice?: string };
@@ -1137,6 +1141,81 @@ describe('ukcrime_search_crimes over a month range', () => {
       expect(singleAt).toBeLessThanOrEqual(2000);
       expect(singleAt).toBeLessThan(Math.min(...rangeSent) + 3000);
       expect(Math.max(...rangeSent)).toBeGreaterThan(singleAt);
+    });
+  });
+
+  describe('persistent_id_shared across a month range', () => {
+    it('flags a cross-month collision across distinct crime ids even under street filter and paging, without mutating cached month records', async () => {
+      const champion = wireLocation(
+        2_279_440,
+        'On or near Champion Square',
+        '51.457900',
+        '-2.583168',
+      );
+      const tucker = wireLocation(2_279_437, 'On or near Tucker Street', '51.458521', '-2.583090');
+      h.upstream.route(
+        'GET',
+        STREET,
+        perMonth({
+          '2026-06': jsonOk([
+            crimeRecord({
+              id: 700_001,
+              month: '2026-06',
+              location: champion,
+              persistent_id: BRISTOL_SHOPLIFTING_SHARED_PID,
+            }),
+            crimeRecord({
+              id: 700_002,
+              month: '2026-06',
+              location: tucker,
+              persistent_id: BRISTOL_SHOPLIFTING_UNIQUE_PID,
+            }),
+          ]),
+          '2026-07': jsonOk([
+            crimeRecord({
+              id: 700_003,
+              month: '2026-07',
+              location: tucker,
+              persistent_id: BRISTOL_SHOPLIFTING_SHARED_PID.toUpperCase(),
+            }),
+          ]),
+        }),
+      );
+      locates();
+
+      // Paged to show only month 2026-07 (offset 2, limit 1): 700003 is still flagged.
+      const paged = await call({
+        ...POINT,
+        month_from: '2026-06',
+        month: '2026-07',
+        offset: 2,
+        limit: 1,
+      });
+      const pagedOut = data(paged);
+      expect(pagedOut.crimes.map((c) => c.id)).toEqual(['700003']);
+      expect(pagedOut.crimes[0]?.persistent_id_shared).toBe(true);
+      expect(text(paged)).toContain(
+        `persistent_id ${BRISTOL_SHOPLIFTING_SHARED_PID.toUpperCase()} (shared)`,
+      );
+
+      // Combined month_from + street_name_contains + offset/limit paging: Tucker has 700002 (unique) and 700003 (shared with Champion Square in 2026-06).
+      const filtered = await call({
+        ...POINT,
+        month_from: '2026-06',
+        month: '2026-07',
+        street_name_contains: 'Tucker',
+        offset: 1,
+        limit: 1,
+      });
+      expect(data(filtered).total).toBe(2);
+      expect(data(filtered).crimes.map((c) => c.id)).toEqual(['700003']);
+      expect(data(filtered).crimes[0]?.persistent_id_shared).toBe(true);
+
+      // A subsequent single-month query for 2026-07 reads the SAME cached records and must NOT see persistent_id_shared (proving cache immutability).
+      const single = data(await call({ ...POINT, month: '2026-07' }));
+      expect(single.crimes.map((c) => c.id)).toEqual(['700003']);
+      expect('persistent_id_shared' in (single.crimes[0] ?? {})).toBe(false);
+      expect(asked()).toHaveLength(2);
     });
   });
 });

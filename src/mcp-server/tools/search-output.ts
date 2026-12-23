@@ -40,6 +40,14 @@ export const LocationSchema = z
 
 export type LocationOutput = z.infer<typeof LocationSchema>;
 
+/** Flag set on a crime record when another distinct crime id in the fetched set shares its `persistent_id`. */
+export const persistentIdSharedField = z
+  .literal(true)
+  .optional()
+  .describe(
+    'True when another crime with a different id in the fetched set carries the same persistent_id, so ukcrime_get_crime_outcomes returns only one of them — compare returned id, category, and month. Omitted otherwise; sharing outside the fetched set cannot be seen.',
+  );
+
 /** The area as searched: the arm and its fields, plus the forces its lookups found. */
 export const AreaEchoSchema = z
   .object({

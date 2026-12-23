@@ -33,6 +33,7 @@ import {
   polygonField,
   presentValuesClause,
   runAreaQuery,
+  sharedPersistentIds,
   streetNameContainsField,
   streetNamesPresentClause,
   streetPredicate,
@@ -43,6 +44,7 @@ import {
   AreaEchoSchema,
   breakdownSchema,
   LocationSchema,
+  persistentIdSharedField,
   renderArea,
   renderBreakdown,
   renderLocation,
@@ -88,6 +90,7 @@ const OutcomeSchema = z
           .describe(
             'Id ukcrime_get_crime_outcomes takes for the full history. Absent when unpublished.',
           ),
+        persistent_id_shared: persistentIdSharedField,
         category: z.string().describe('Category slug.'),
         month: z.string().describe('Month recorded, YYYY-MM; can be years before the outcome.'),
         location: LocationSchema.optional().describe('Absent when the crime has no location.'),
@@ -414,6 +417,19 @@ export const searchOutcomesTool = tool('ukcrime_search_outcomes', {
         : inCategory;
     const total = matched.length;
     const page = pageOf(matched, input.offset, cap);
+    // Detect shared persistent_ids across the full fetched set before local filters and paging.
+    const sharedPids = page.rows.some((outcome) => outcome.crime.persistent_id)
+      ? sharedPersistentIds(run.records.map((entry) => entry.crime))
+      : undefined;
+    const outcomes =
+      !sharedPids || sharedPids.size === 0
+        ? [...page.rows]
+        : page.rows.map((outcome) =>
+            outcome.crime.persistent_id &&
+            sharedPids.has(outcome.crime.persistent_id.trim().toLowerCase())
+              ? { ...outcome, crime: { ...outcome.crime, persistent_id_shared: true as const } }
+              : outcome,
+          );
     ctx.enrich({ truncated: page.nextOffset !== undefined, shown: page.rows.length });
 
     const notes: string[] = [];
@@ -465,7 +481,7 @@ export const searchOutcomesTool = tool('ukcrime_search_outcomes', {
       unfiltered_total: run.records.length,
       by_outcome: outcomeCounts(matched),
       by_crime_month: crimeMonthCounts(matched),
-      outcomes: [...page.rows],
+      outcomes,
       ...(page.nextOffset !== undefined ? { next_offset: page.nextOffset } : {}),
     };
   },
@@ -519,7 +535,11 @@ export const searchOutcomesTool = tool('ukcrime_search_outcomes', {
         `id ${inline(crime.id)}`,
         `crime month ${inline(crime.month)}`,
       ];
-      if (crime.persistent_id) head.push(`persistent_id ${inline(crime.persistent_id)}`);
+      if (crime.persistent_id) {
+        head.push(
+          `persistent_id ${inline(crime.persistent_id)}${crime.persistent_id_shared ? ' (shared)' : ''}`,
+        );
+      }
       lines.push(`  - Crime: ${head.join(' · ')}`);
       if (crime.location) lines.push(`  - Location: ${renderLocation(crime.location)}`);
       if (crime.context) {
