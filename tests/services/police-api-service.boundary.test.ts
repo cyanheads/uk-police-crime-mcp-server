@@ -1228,16 +1228,38 @@ describe('PoliceApiService request boundary', () => {
       expect(h.upstream.count('/forces')).toBe(1);
     });
 
-    it('leaves a failure untyped, never retryable, when the call was cancelled as the upstream answered', async () => {
+    it('leaves a failure untyped, never retryable, when an uncached call was cancelled as the upstream answered', async () => {
       const controller = new AbortController();
-      h.upstream.route('GET', '/forces', () => {
+      h.upstream.route('GET', '/leicestershire/NX01', () => {
         controller.abort(new Error('client went away'));
         return new Response(null, { status: 502 });
       });
-      const error = await failure(h.service.getForces(h.ctxWith(controller.signal), h.budget()));
+      const error = await failure(
+        h.service.getNeighbourhood(
+          'leicestershire',
+          'NX01',
+          h.ctxWith(controller.signal),
+          h.budget(),
+        ),
+      );
       expect(error.message).toBe('data.police.uk returned HTTP 502.');
       expect(error.data).not.toHaveProperty('reason');
       expect(error.data).not.toHaveProperty('retryable');
+      expect(h.upstream.count('/leicestershire/NX01')).toBe(1);
+    });
+
+    it('rejects immediately with the abort reason, untyped and never retryable, when a coalesced call is cancelled as the upstream answers', async () => {
+      const controller = new AbortController();
+      const reason = new Error('client went away');
+      h.upstream.route('GET', '/forces', () => {
+        controller.abort(reason);
+        return new Response(null, { status: 502 });
+      });
+      const outcome = h.service.getForces(h.ctxWith(controller.signal), h.budget()).then(
+        () => 'resolved',
+        (error: unknown) => error,
+      );
+      expect(await settle(outcome)).toBe(reason);
       expect(h.upstream.count('/forces')).toBe(1);
     });
 

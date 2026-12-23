@@ -2,8 +2,8 @@
  * @fileoverview PoliceApiService — the only path to data.police.uk. Owns the
  * request boundary (per-call status accept-lists, a decoded-byte ceiling, tag
  * characters dropped at the parse, the 503 overload value and its separately
- * paced health probe), the process-wide pacer, retry and per-call budget, and
- * every in-process cache. Reference methods (availability, forces, categories,
+ * paced health probe), the process-wide pacer, retry and per-call budget,
+ * single-flight coalescing, and every in-process cache. Reference methods (availability, forces, categories,
  * force detail, neighbourhood lists), the locate and boundary lookups, and the
  * generic area query live here; tools add nothing between themselves and the
  * upstream.
@@ -50,6 +50,12 @@ import {
   toCoordinate,
   webUrl,
 } from './records.js';
+import {
+  type FlightHandle,
+  type JoinOptions,
+  SingleFlightGroup,
+  type SingleFlightOptions,
+} from './single-flight.js';
 import type {
   Availability,
   CallBudget,
@@ -76,6 +82,8 @@ const CALL_BUDGET_MS = 50_000;
 const SERVICE_CALL_DEADLINE_MS = 45_000;
 /** Least time the attempt after an honoured `Retry-After` must still have; a wait leaving less fails at once, naming the wait. */
 const MIN_ATTEMPT_AFTER_WAIT_MS = 10_000;
+/** Most retries after attempt 1 on any upstream request (3 total attempts). */
+const MAX_RETRIES = 2;
 /** One attempt's ceiling on every route but `/outcomes-at-location`; the slowest successful call observed on them took 17.3 s. */
 const ATTEMPT_TIMEOUT_MS = 30_000;
 /** Longest a request waits in the pacer queue before it is shed; an area request's wait for an area slot counts toward it. */
@@ -159,10 +167,6 @@ interface UpstreamRequest {
   readonly area?: boolean;
   /** Each attempt runs to the retry deadline instead of {@link ATTEMPT_TIMEOUT_MS}, so a slow answer is never aborted and resent. */
   readonly attemptToDeadline?: boolean;
-  /** Recovery hint for a failure at the retry deadline. */
-  readonly deadlineHint?: string;
-  /** The first attempt is sent only if one full attempt still fits in the call budget once it has waited for its slots; otherwise the answer is `late`, unsent. */
-  readonly fullAttempt?: boolean;
   readonly method?: 'GET' | 'POST';
   /** A 404 is an answer: returned as `miss`, body unread. */
   readonly notFoundIsMiss?: boolean;
@@ -181,9 +185,29 @@ type Overloaded = { readonly kind: 'overloaded' };
 type TooLarge = { readonly kind: 'too_large' };
 type Answer = Body | Late | Miss | Overloaded | TooLarge;
 
+type AreaFlightResult =
+  | {
+      readonly kind: 'found';
+      readonly uncachedBytes: number | undefined;
+      readonly value: readonly unknown[];
+      readonly weight: number;
+    }
+  | Late
+  | Miss
+  | Overloaded
+  | TooLarge;
+
+interface RecheckFlightResult {
+  readonly availability: Availability;
+  readonly refreshedLatest: string | undefined;
+}
+
 const LATE: Late = { kind: 'late' };
 const MISS: Miss = { kind: 'miss' };
 const TOO_LARGE: TooLarge = { kind: 'too_large' };
+
+/** Carries HTTP 400 request metadata from a shared flight to each active waiter's `ctx.log`. */
+const badRequestMeta = new WeakMap<McpError, { readonly method: string; readonly path: string }>();
 
 /**
  * Validates an upstream body against its raw schema. A mismatch means the
@@ -256,7 +280,7 @@ const SHED_MESSAGE =
  */
 function typedFailure(
   error: unknown,
-  request: UpstreamRequest,
+  deadlineHint: string | undefined,
   now: number,
   sent: boolean,
 ): unknown {
@@ -300,7 +324,7 @@ function typedFailure(
     error.code === JsonRpcErrorCode.Timeout &&
     (data.reason === 'retry_deadline_exceeded' || attemptTimedOut)
   ) {
-    return typed(error.code, error.message, 'retry_deadline_exceeded', request.deadlineHint);
+    return typed(error.code, error.message, 'retry_deadline_exceeded', deadlineHint);
   }
   const upstreamDown =
     data.reason === undefined &&
@@ -431,6 +455,10 @@ export class PoliceApiService {
   private lastRecheckAt = Number.NEGATIVE_INFINITY;
   /** The latest month of the last availability read; when it moves, the area cache is cleared. */
   private releaseSeen: string | undefined;
+  /** Bumped whenever a release change clears `areaCache` so pre-generation flights never write stale entries. */
+  private areaGeneration = 0;
+  /** Bumped whenever `recheckLatest` invalidates `availabilityCache` so pre-generation flights never overwrite newer availability or `releaseSeen`. */
+  private availabilityGeneration = 0;
 
   private readonly availabilityCache: LruCache<Availability>;
   private readonly forcesCache: LruCache<readonly Force[]>;
@@ -441,6 +469,18 @@ export class PoliceApiService {
   private readonly locateCache: LruCache<Lookup<LocatedNeighbourhood>>;
   private readonly crimeHistoryMissCache: LruCache<Miss>;
   private readonly areaCache: LruCache<AreaRecords<unknown>>;
+
+  private readonly availabilityFlights: SingleFlightGroup<Availability>;
+  private readonly forcesFlights: SingleFlightGroup<readonly Force[]>;
+  private readonly categoriesFlights: SingleFlightGroup<readonly Category[]>;
+  private readonly forceDetailFlights: SingleFlightGroup<Lookup<ForceDetail>>;
+  private readonly neighbourhoodsFlights: SingleFlightGroup<Lookup<readonly Neighbourhood[]>>;
+  private readonly boundaryFlights: SingleFlightGroup<Lookup<readonly MapPoint[]>>;
+  private readonly locateFlights: SingleFlightGroup<Lookup<LocatedNeighbourhood>>;
+  private readonly crimeHistoryFlights: SingleFlightGroup<Lookup<CrimeHistory>>;
+  private readonly areaFlights: SingleFlightGroup<AreaFlightResult>;
+  private readonly recheckFlights: SingleFlightGroup<RecheckFlightResult>;
+  private readonly flightGroups: readonly { dispose(): void }[];
 
   constructor(options: PoliceApiServiceOptions) {
     this.fetchFn = options.fetch;
@@ -472,6 +512,64 @@ export class PoliceApiService {
       ttlMs: 15 * MINUTE_MS,
       now,
     });
+
+    const flightOptions: SingleFlightOptions = {
+      now,
+      flightDeadlineMs: SERVICE_CALL_DEADLINE_MS,
+      minAttemptAfterWaitMs: MIN_ATTEMPT_AFTER_WAIT_MS,
+      maxRetries: MAX_RETRIES,
+      mapFailure: typedFailure,
+      budgetExhaustedError: () =>
+        timeout('This call used up its 50-second budget before data.police.uk answered.', {
+          reason: 'call_budget_exhausted',
+        }),
+      shedError: () =>
+        new McpError(JsonRpcErrorCode.RateLimited, SHED_MESSAGE, {
+          reason: 'pacer_shed',
+          retryable: true,
+        }),
+      deadlineExceededError: ({ deadlineHint, deadlineMs, elapsedMs, retryAttempts }) =>
+        timeout(
+          `data.police.uk exceeded its ${deadlineMs}ms retry deadline after ${retryAttempts} attempt${retryAttempts > 1 ? 's' : ''}.`,
+          {
+            reason: 'retry_deadline_exceeded',
+            retryable: true,
+            deadlineMs,
+            elapsedMs,
+            retryAttempts,
+            ...(deadlineHint ? { recovery: { hint: deadlineHint } } : {}),
+          },
+        ),
+      onWaiterError: (error, ctx) => {
+        if (!(error instanceof McpError)) return;
+        const meta = badRequestMeta.get(error);
+        if (meta) {
+          ctx.log.error(
+            'data.police.uk rejected a request this server built (HTTP 400)',
+            error,
+            meta,
+          );
+        }
+      },
+    };
+
+    const groups: { dispose(): void }[] = [];
+    const createGroup = <V>(): SingleFlightGroup<V> => {
+      const group = new SingleFlightGroup<V>(flightOptions);
+      groups.push(group);
+      return group;
+    };
+    this.availabilityFlights = createGroup();
+    this.forcesFlights = createGroup();
+    this.categoriesFlights = createGroup();
+    this.forceDetailFlights = createGroup();
+    this.neighbourhoodsFlights = createGroup();
+    this.boundaryFlights = createGroup();
+    this.locateFlights = createGroup();
+    this.crimeHistoryFlights = createGroup();
+    this.areaFlights = createGroup();
+    this.recheckFlights = createGroup();
+    this.flightGroups = groups;
   }
 
   /** Opens a tool call's 50 s budget. Call once at handler start; pass it to every service call. */
@@ -489,8 +587,9 @@ export class PoliceApiService {
     return budget.deadlineAt - this.now() >= ATTEMPT_TIMEOUT_MS;
   }
 
-  /** Releases both pacers: clears their timers and rejects queued requests. Wired to `createApp({ teardown })`. */
+  /** Aborts in-flight shared reads, clears waiter timers, and releases both pacers. Wired to `createApp({ teardown })`. */
   dispose(): void {
+    for (const group of this.flightGroups) group.dispose();
     this.areaGate.dispose();
     this.pacer.dispose();
   }
@@ -498,31 +597,44 @@ export class PoliceApiService {
   // --- Reference methods ---------------------------------------------------
 
   /** The published-month window and each month's stop-and-search publishers (cached 1 h). A read whose latest month differs from the last one read clears the area cache. */
-  async getAvailability(ctx: Context, budget: CallBudget): Promise<Availability> {
+  getAvailability(ctx: Context, budget: CallBudget): Promise<Availability> {
     const cached = this.availabilityCache.get(SINGLETON_KEY);
-    if (cached) return cached;
-    const path = '/crimes-street-dates';
-    const [first, ...rest] = parseUpstream(
-      RawStreetDates,
-      (await this.send({ path }, ctx, budget)).json,
-      path,
-    );
-    let latest = first.date;
-    let earliest = first.date;
-    for (const { date } of rest) {
-      if (date > latest) latest = date;
-      if (date < earliest) earliest = date;
-    }
-    const months = [first, ...rest]
-      .map((row) => ({ month: row.date, stopSearchForces: row['stop-and-search'] }))
-      .sort((a, b) => compareText(b.month, a.month));
-    const availability: Availability = { latest, earliest, months };
-    // A new latest month is a monthly release that can revise or backfill earlier months:
-    // area answers cached before it would sit beside publication lists read after it.
-    if (this.releaseSeen !== undefined && latest !== this.releaseSeen) this.areaCache.clear();
-    this.releaseSeen = latest;
-    this.availabilityCache.set(SINGLETON_KEY, availability);
-    return availability;
+    if (cached) return Promise.resolve(cached);
+    return this.loadAvailability({ ctx, budget, signal: ctx.signal });
+  }
+
+  private loadAvailability(join: JoinOptions): Promise<Availability> {
+    const generation = this.availabilityGeneration;
+    return this.availabilityFlights.run(SINGLETON_KEY, join, async (flight) => {
+      const path = '/crimes-street-dates';
+      const [first, ...rest] = parseUpstream(
+        RawStreetDates,
+        (await this.sendShared({ path }, flight)).json,
+        path,
+      );
+      let latest = first.date;
+      let earliest = first.date;
+      for (const { date } of rest) {
+        if (date > latest) latest = date;
+        if (date < earliest) earliest = date;
+      }
+      const months = [first, ...rest]
+        .map((row) => ({ month: row.date, stopSearchForces: row['stop-and-search'] }))
+        .sort((a, b) => compareText(b.month, a.month));
+      const availability: Availability = { latest, earliest, months };
+      if (generation === this.availabilityGeneration) {
+        // A new latest month is a monthly release that can revise or backfill earlier months:
+        // area answers cached before it would sit beside publication lists read after it.
+        if (this.releaseSeen !== undefined && latest !== this.releaseSeen) {
+          this.areaCache.clear();
+          this.areaGeneration += 1;
+          this.areaFlights.detachAll();
+        }
+        this.releaseSeen = latest;
+        this.availabilityCache.set(SINGLETON_KEY, availability);
+      }
+      return availability;
+    });
   }
 
   /**
@@ -548,13 +660,23 @@ export class PoliceApiService {
   }
 
   /** The 44 forces `/forces` lists (43 England and Wales + `northern-ireland`), cached 24 h. Excludes `btp`. */
-  async getForces(ctx: Context, budget: CallBudget): Promise<readonly Force[]> {
+  getForces(ctx: Context, budget: CallBudget): Promise<readonly Force[]> {
     const cached = this.forcesCache.get(SINGLETON_KEY);
-    if (cached) return cached;
-    const path = '/forces';
-    const forces = parseUpstream(RawForces, (await this.send({ path }, ctx, budget)).json, path);
-    this.forcesCache.set(SINGLETON_KEY, forces);
-    return forces;
+    if (cached) return Promise.resolve(cached);
+    return this.forcesFlights.run(
+      SINGLETON_KEY,
+      { ctx, budget, signal: ctx.signal },
+      async (flight) => {
+        const path = '/forces';
+        const forces = parseUpstream(
+          RawForces,
+          (await this.sendShared({ path }, flight)).json,
+          path,
+        );
+        this.forcesCache.set(SINGLETON_KEY, forces);
+        return forces;
+      },
+    );
   }
 
   /**
@@ -598,17 +720,23 @@ export class PoliceApiService {
   }
 
   /** The 15 crime categories, `all-crime` included, cached 24 h (the list does not vary by month). */
-  async getCategories(ctx: Context, budget: CallBudget): Promise<readonly Category[]> {
+  getCategories(ctx: Context, budget: CallBudget): Promise<readonly Category[]> {
     const cached = this.categoriesCache.get(SINGLETON_KEY);
-    if (cached) return cached;
-    const path = '/crime-categories';
-    const categories = parseUpstream(
-      RawCategories,
-      (await this.send({ path }, ctx, budget)).json,
-      path,
-    ).map(({ url, name }) => ({ slug: url, name }));
-    this.categoriesCache.set(SINGLETON_KEY, categories);
-    return categories;
+    if (cached) return Promise.resolve(cached);
+    return this.categoriesFlights.run(
+      SINGLETON_KEY,
+      { ctx, budget, signal: ctx.signal },
+      async (flight) => {
+        const path = '/crime-categories';
+        const categories = parseUpstream(
+          RawCategories,
+          (await this.sendShared({ path }, flight)).json,
+          path,
+        ).map(({ url, name }) => ({ slug: url, name }));
+        this.categoriesCache.set(SINGLETON_KEY, categories);
+        return categories;
+      },
+    );
   }
 
   /**
@@ -633,45 +761,53 @@ export class PoliceApiService {
    * `/forces/{id}` — website (only an `http:` or `https:` URL) and switchboard.
    * 404 (unknown force, or `btp`) → miss. Cached 24 h.
    */
-  async getForceDetail(id: string, ctx: Context, budget: CallBudget): Promise<Lookup<ForceDetail>> {
+  getForceDetail(id: string, ctx: Context, budget: CallBudget): Promise<Lookup<ForceDetail>> {
     const cached = this.forceDetailCache.get(id);
-    if (cached) return cached;
-    const path = `/forces/${encodeURIComponent(id)}`;
-    const answer = await this.send({ path, notFoundIsMiss: true }, ctx, budget);
-    let result: Lookup<ForceDetail> = MISS;
-    if (answer.kind === 'ok') {
-      const raw = parseUpstream(RawForceDetail, answer.json, path);
-      const url = webUrl(raw.url);
-      result = {
-        kind: 'found',
-        value: {
-          id: raw.id,
-          name: raw.name,
-          ...(url ? { url } : {}),
-          ...(raw.telephone?.trim() ? { telephone: raw.telephone.trim() } : {}),
-        },
-      };
-    }
-    this.forceDetailCache.set(id, result);
-    return result;
+    if (cached) return Promise.resolve(cached);
+    return this.forceDetailFlights.run(id, { ctx, budget, signal: ctx.signal }, async (flight) => {
+      const path = `/forces/${encodeURIComponent(id)}`;
+      const answer = await this.sendShared({ path, notFoundIsMiss: true }, flight);
+      let result: Lookup<ForceDetail> = MISS;
+      if (answer.kind === 'ok') {
+        const raw = parseUpstream(RawForceDetail, answer.json, path);
+        const url = webUrl(raw.url);
+        result = {
+          kind: 'found',
+          value: {
+            id: raw.id,
+            name: raw.name,
+            ...(url ? { url } : {}),
+            ...(raw.telephone?.trim() ? { telephone: raw.telephone.trim() } : {}),
+          },
+        };
+      }
+      this.forceDetailCache.set(id, result);
+      return result;
+    });
   }
 
   /** `/{force}/neighbourhoods` — ids and names in upstream order. 404 (unknown force) → miss. Cached 24 h. */
-  async getNeighbourhoods(
+  getNeighbourhoods(
     force: string,
     ctx: Context,
     budget: CallBudget,
   ): Promise<Lookup<readonly Neighbourhood[]>> {
     const cached = this.neighbourhoodsCache.get(force);
-    if (cached) return cached;
-    const path = `/${encodeURIComponent(force)}/neighbourhoods`;
-    const answer = await this.send({ path, notFoundIsMiss: true }, ctx, budget);
-    const result: Lookup<readonly Neighbourhood[]> =
-      answer.kind === 'ok'
-        ? { kind: 'found', value: parseUpstream(RawNeighbourhoods, answer.json, path) }
-        : MISS;
-    this.neighbourhoodsCache.set(force, result);
-    return result;
+    if (cached) return Promise.resolve(cached);
+    return this.neighbourhoodsFlights.run(
+      force,
+      { ctx, budget, signal: ctx.signal },
+      async (flight) => {
+        const path = `/${encodeURIComponent(force)}/neighbourhoods`;
+        const answer = await this.sendShared({ path, notFoundIsMiss: true }, flight);
+        const result: Lookup<readonly Neighbourhood[]> =
+          answer.kind === 'ok'
+            ? { kind: 'found', value: parseUpstream(RawNeighbourhoods, answer.json, path) }
+            : MISS;
+        this.neighbourhoodsCache.set(force, result);
+        return result;
+      },
+    );
   }
 
   // --- Area lookups ----------------------------------------------------------
@@ -717,7 +853,7 @@ export class PoliceApiService {
    * point. 404 (outside coverage) → miss. Keyed and sent at 6 dp; cached 24 h in
    * an LRU capped at 10,000 points.
    */
-  async locate(
+  locate(
     lat: number,
     lng: number,
     ctx: Context,
@@ -725,15 +861,17 @@ export class PoliceApiService {
   ): Promise<Lookup<LocatedNeighbourhood>> {
     const q = `${lat.toFixed(6)},${lng.toFixed(6)}`;
     const cached = this.locateCache.get(q);
-    if (cached) return cached;
-    const path = '/locate-neighbourhood';
-    const answer = await this.send({ path, params: { q }, notFoundIsMiss: true }, ctx, budget);
-    const result: Lookup<LocatedNeighbourhood> =
-      answer.kind === 'ok'
-        ? { kind: 'found', value: parseUpstream(RawLocate, answer.json, path) }
-        : MISS;
-    this.locateCache.set(q, result);
-    return result;
+    if (cached) return Promise.resolve(cached);
+    return this.locateFlights.run(q, { ctx, budget, signal: ctx.signal }, async (flight) => {
+      const path = '/locate-neighbourhood';
+      const answer = await this.sendShared({ path, params: { q }, notFoundIsMiss: true }, flight);
+      const result: Lookup<LocatedNeighbourhood> =
+        answer.kind === 'ok'
+          ? { kind: 'found', value: parseUpstream(RawLocate, answer.json, path) }
+          : MISS;
+      this.locateCache.set(q, result);
+      return result;
+    });
   }
 
   /**
@@ -741,7 +879,7 @@ export class PoliceApiService {
    * order (its first vertex repeated last). 404 (unknown or wrongly cased id) →
    * miss. Cached 24 h, 64 entries LRU. Vertices that fail to parse are dropped.
    */
-  async getBoundary(
+  getBoundary(
     force: string,
     neighbourhoodId: string,
     ctx: Context,
@@ -749,21 +887,23 @@ export class PoliceApiService {
   ): Promise<Lookup<readonly MapPoint[]>> {
     const path = neighbourhoodPath(force, neighbourhoodId, 'boundary');
     const cached = this.boundaryCache.get(path);
-    if (cached) return cached;
-    const answer = await this.send({ path, notFoundIsMiss: true }, ctx, budget);
-    let result: Lookup<readonly MapPoint[]> = MISS;
-    if (answer.kind === 'ok') {
-      const vertices: MapPoint[] = [];
-      for (const raw of parseUpstream(RawBoundary, answer.json, path)) {
-        const latitude = toCoordinate(raw.latitude);
-        const longitude = toCoordinate(raw.longitude);
-        if (latitude !== undefined && longitude !== undefined)
-          vertices.push({ latitude, longitude });
+    if (cached) return Promise.resolve(cached);
+    return this.boundaryFlights.run(path, { ctx, budget, signal: ctx.signal }, async (flight) => {
+      const answer = await this.sendShared({ path, notFoundIsMiss: true }, flight);
+      let result: Lookup<readonly MapPoint[]> = MISS;
+      if (answer.kind === 'ok') {
+        const vertices: MapPoint[] = [];
+        for (const raw of parseUpstream(RawBoundary, answer.json, path)) {
+          const latitude = toCoordinate(raw.latitude);
+          const longitude = toCoordinate(raw.longitude);
+          if (latitude !== undefined && longitude !== undefined)
+            vertices.push({ latitude, longitude });
+        }
+        result = { kind: 'found', value: vertices };
       }
-      result = { kind: 'found', value: vertices };
-    }
-    this.boundaryCache.set(path, result);
-    return result;
+      this.boundaryCache.set(path, result);
+      return result;
+    });
   }
 
   // --- Neighbourhood team and crime history ---------------------------------
@@ -836,22 +976,28 @@ export class PoliceApiService {
    * (unknown or upper-cased id) → miss, cached 15 min in an LRU capped at
    * 10,000 ids; a found history is not cached.
    */
-  async getCrimeHistory(
+  getCrimeHistory(
     persistentId: string,
     ctx: Context,
     budget: CallBudget,
   ): Promise<Lookup<CrimeHistory>> {
-    if (this.crimeHistoryMissCache.get(persistentId)) return MISS;
-    const path = `/outcomes-for-crime/${encodeURIComponent(persistentId)}`;
-    const answer = await this.send({ path, notFoundIsMiss: true }, ctx, budget);
-    if (answer.kind === 'miss') {
-      this.crimeHistoryMissCache.set(persistentId, MISS);
-      return MISS;
-    }
-    return {
-      kind: 'found',
-      value: normalizeCrimeHistory(parseUpstream(RawCrimeHistory, answer.json, path)),
-    };
+    if (this.crimeHistoryMissCache.get(persistentId)) return Promise.resolve(MISS);
+    return this.crimeHistoryFlights.run(
+      persistentId,
+      { ctx, budget, signal: ctx.signal },
+      async (flight) => {
+        const path = `/outcomes-for-crime/${encodeURIComponent(persistentId)}`;
+        const answer = await this.sendShared({ path, notFoundIsMiss: true }, flight);
+        if (answer.kind === 'miss') {
+          this.crimeHistoryMissCache.set(persistentId, MISS);
+          return MISS;
+        }
+        return {
+          kind: 'found',
+          value: normalizeCrimeHistory(parseUpstream(RawCrimeHistory, answer.json, path)),
+        };
+      },
+    );
   }
 
   /**
@@ -914,37 +1060,62 @@ export class PoliceApiService {
     // The key covers method, route and params, and each route has one normalizer, so a hit holds T[].
     const cached = this.areaCache.get(key) as AreaRecords<T> | undefined;
     if (cached) return { kind: 'found', value: cached.records, weight: cached.weight };
-    const answer = await this.send(
+    const generation = this.areaGeneration;
+    const flightResult = await this.areaFlights.run(
+      key,
       {
-        path: query.path,
-        method,
-        params: query.params,
-        notFoundIsMiss: query.notFoundIsMiss ?? false,
-        attemptToDeadline: query.attemptToDeadline ?? false,
-        ...(query.deadlineHint ? { deadlineHint: query.deadlineHint } : {}),
+        ctx,
+        budget,
+        signal: ctx.signal,
         fullAttempt,
-        area: true,
+        ...(query.deadlineHint ? { deadlineHint: query.deadlineHint } : {}),
       },
-      ctx,
-      budget,
+      async (flight) => {
+        const answer = await this.sendShared(
+          {
+            path: query.path,
+            method,
+            params: query.params,
+            notFoundIsMiss: query.notFoundIsMiss ?? false,
+            attemptToDeadline: query.attemptToDeadline ?? false,
+            area: true,
+          },
+          flight,
+        );
+        if (answer.kind !== 'ok') return answer;
+        const records = query.normalize(answer.json);
+        const weight = answer.bytes * AREA_WEIGHT_PER_BYTE;
+        const tooHeavy = weight > RANGE_MAX_WEIGHT;
+        if (!tooHeavy && generation === this.areaGeneration) {
+          this.areaCache.set(key, { records, weight }, weight);
+        }
+        return {
+          kind: 'found',
+          value: records,
+          weight,
+          uncachedBytes: tooHeavy ? answer.bytes : undefined,
+        };
+      },
     );
-    if (answer.kind === 'miss' || answer.kind === 'late') return answer;
-    if (answer.kind === 'overloaded') return this.refuseOverloaded(query, ctx, budget);
-    if (answer.kind === 'too_large') {
+    if (flightResult.kind === 'miss' || flightResult.kind === 'late') return flightResult;
+    if (flightResult.kind === 'overloaded') return this.refuseOverloaded(query, ctx, budget);
+    if (flightResult.kind === 'too_large') {
       throw areaTooLarge(
         query,
         `data.police.uk answered this area for ${query.params.date} with more than the 32 MiB this server reads for one area, so the area is too large to answer.`,
       );
     }
-    const records = query.normalize(answer.json);
-    const weight = answer.bytes * AREA_WEIGHT_PER_BYTE;
-    const cachedNow = this.areaCache.set(key, { records, weight }, weight);
-    if (!cachedNow)
+    if (flightResult.uncachedBytes !== undefined) {
       ctx.log.info('Area response too large to cache; served uncached', {
         path: query.path,
-        bytes: answer.bytes,
+        bytes: flightResult.uncachedBytes,
       });
-    return { kind: 'found', value: records, weight };
+    }
+    return {
+      kind: 'found',
+      value: flightResult.value as readonly T[],
+      weight: flightResult.weight,
+    };
   }
 
   // --- Request boundary ------------------------------------------------------
@@ -952,7 +1123,8 @@ export class PoliceApiService {
   /**
    * Re-reads `/crime-last-updated` and refreshes availability when the latest
    * month moved. Throttled to once a minute by the last successful read, so a
-   * failed re-check never stands in for one.
+   * failed re-check never stands in for one. Concurrent callers coalesce onto
+   * one re-check and conditional availability refresh.
    */
   private async recheckLatest(
     availability: Availability,
@@ -960,20 +1132,50 @@ export class PoliceApiService {
     budget: CallBudget,
   ): Promise<Availability> {
     const at = this.now();
-    if (at - this.lastRecheckAt < RECHECK_INTERVAL_MS) return availability;
-    const path = '/crime-last-updated';
-    const { date } = parseUpstream(
-      RawLastUpdated,
-      (await this.send({ path }, ctx, budget)).json,
-      path,
+    if (!this.recheckFlights.has(SINGLETON_KEY) && at - this.lastRecheckAt < RECHECK_INTERVAL_MS) {
+      return this.availabilityCache.get(SINGLETON_KEY) ?? availability;
+    }
+    const result = await this.recheckFlights.run(
+      SINGLETON_KEY,
+      { ctx, budget, signal: ctx.signal },
+      async (flight) => {
+        const path = '/crime-last-updated';
+        const { date } = parseUpstream(
+          RawLastUpdated,
+          (await this.sendShared({ path }, flight)).json,
+          path,
+        );
+        this.lastRecheckAt = flight.startedAt;
+        const publishedMonth = date.slice(0, 7);
+        const baseline = this.releaseSeen ?? availability.latest;
+        if (publishedMonth <= baseline) {
+          return {
+            availability: this.availabilityCache.get(SINGLETON_KEY) ?? availability,
+            refreshedLatest: undefined,
+          };
+        }
+        this.availabilityCache.delete(SINGLETON_KEY);
+        this.availabilityGeneration += 1;
+        this.availabilityFlights.detachAll();
+        const bridgeBudget: CallBudget = {
+          get deadlineAt() {
+            return flight.maxWaiterDeadlineAt();
+          },
+        };
+        const refreshed = await this.loadAvailability({
+          budget: bridgeBudget,
+          signal: flight.signal,
+          timerMs: Math.max(1, flight.remainingFlightMs()),
+        });
+        return { availability: refreshed, refreshedLatest: publishedMonth };
+      },
     );
-    this.lastRecheckAt = at;
-    if (date.slice(0, 7) <= availability.latest) return availability;
-    ctx.log.info('data.police.uk published a newer month; refreshing availability', {
-      latest: date.slice(0, 7),
-    });
-    this.availabilityCache.delete(SINGLETON_KEY);
-    return this.getAvailability(ctx, budget);
+    if (result.refreshedLatest !== undefined) {
+      ctx.log.info('data.police.uk published a newer month; refreshing availability', {
+        latest: result.refreshedLatest,
+      });
+    }
+    return result.availability;
   }
 
   /** Resolves a 503 on an area route into `area_too_large` or `upstream_unavailable` by probing health. */
@@ -1027,24 +1229,15 @@ export class PoliceApiService {
   }
 
   /**
-   * Sends one request: retry outside, pacer inside, status handling, the capped
-   * read and the JSON parse inside each attempt. An area request first waits for
-   * one of the {@link AREA_SLOTS} area slots, and that wait comes out of the same
-   * 20 s it may then wait for a pacer slot; a `fullAttempt` request whose first
-   * attempt comes out of those waits with less than one full attempt left in the
-   * call budget is answered `late` and never sent. The retry deadline is
-   * `min(45 s, what remains of the call budget)`; an upstream `Retry-After` that
-   * leaves the next attempt {@link MIN_ATTEMPT_AFTER_WAIT_MS} of it is waited out
-   * between attempts, holding no slot, and one that does not fails at once. A
-   * failure that leaves the loop is typed by {@link typedFailure}, which reads a
-   * deadline reached before any attempt was sent as a shed; a cancelled call
-   * rethrows untouched.
+   * Sends one uncached, non-coalesced request (the four neighbourhood reads):
+   * retry outside, pacer inside, status handling, capped read and JSON parse
+   * inside each attempt. The retry deadline is `min(45 s, what remains of the
+   * call budget)`; an upstream `Retry-After` that leaves the next attempt
+   * {@link MIN_ATTEMPT_AFTER_WAIT_MS} of it is waited out between attempts,
+   * holding no slot, and one that does not fails at once. A failure that leaves
+   * the loop is typed by {@link typedFailure}, which reads a deadline reached
+   * before any attempt was sent as a shed; a cancelled call rethrows untouched.
    */
-  private send(
-    request: UpstreamRequest & { readonly area: true },
-    ctx: Context,
-    budget: CallBudget,
-  ): Promise<Answer>;
   private send(
     request: UpstreamRequest & { readonly notFoundIsMiss: true },
     ctx: Context,
@@ -1060,7 +1253,6 @@ export class PoliceApiService {
     }
     const deadlineMs = Math.min(SERVICE_CALL_DEADLINE_MS, remainingMs);
     const latestRetryAt = this.now() + deadlineMs - MIN_ATTEMPT_AFTER_WAIT_MS;
-    let attempts = 0;
     /** Whether any attempt left the queues for the upstream; a deadline before one did is a shed, not a slow upstream. */
     let sent = false;
     /** The framework's verdict, except that a `Retry-After` ending after `latestRetryAt` is not waited out. */
@@ -1074,30 +1266,17 @@ export class PoliceApiService {
     try {
       return await withRetry(
         ({ signal, remainingMs: attemptBudgetMs }) => {
-          attempts += 1;
-          const mustFit = request.fullAttempt === true && attempts === 1;
-          const timeoutMs = request.attemptToDeadline
-            ? attemptBudgetMs
-            : Math.min(ATTEMPT_TIMEOUT_MS, attemptBudgetMs);
-          const paced = (pacedSignal: AbortSignal, maxWaitMs: number) =>
-            this.pacer.run(
-              (runSignal) => {
-                if (mustFit && !this.fitsAttempt(budget)) return Promise.resolve(LATE);
-                sent = true;
-                return this.attempt(request, runSignal, timeoutMs, ctx);
-              },
-              { signal: pacedSignal, maxWaitMs },
-            );
-          if (!request.area) return paced(signal, PACER_MAX_WAIT_MS);
-          const queuedAt = this.now();
-          return this.areaGate.run(
-            (gateSignal) =>
-              paced(gateSignal, Math.max(0, PACER_MAX_WAIT_MS - (this.now() - queuedAt))),
+          const timeoutMs = Math.min(ATTEMPT_TIMEOUT_MS, attemptBudgetMs);
+          return this.pacer.run(
+            (runSignal) => {
+              sent = true;
+              return this.attempt(request, runSignal, timeoutMs, ctx);
+            },
             { signal, maxWaitMs: PACER_MAX_WAIT_MS },
           );
         },
         {
-          maxRetries: 2,
+          maxRetries: MAX_RETRIES,
           baseDelayMs: 1000,
           // No Retry-After cap of its own: isTransient decides which waits are taken.
           maxDelayMs: deadlineMs,
@@ -1110,8 +1289,76 @@ export class PoliceApiService {
       );
     } catch (error) {
       if (ctx.signal.aborted) throw error;
-      throw typedFailure(error, request, this.now(), sent);
+      throw typedFailure(error, undefined, this.now(), sent);
     }
+  }
+
+  /**
+   * Sends one shared-flight request under the flight's internal AbortController
+   * and 45 s ceiling, detached from any individual caller's RequestContext.
+   * Evaluates `Retry-After` dynamically across active waiters and checks
+   * `fullAttempt` waiters right before attempt 1 sends.
+   */
+  private sendShared(
+    request: UpstreamRequest & { readonly area: true },
+    flight: FlightHandle,
+  ): Promise<Answer>;
+  private sendShared(
+    request: UpstreamRequest & { readonly notFoundIsMiss: true },
+    flight: FlightHandle,
+  ): Promise<Body | Miss>;
+  private sendShared(request: UpstreamRequest, flight: FlightHandle): Promise<Body>;
+  private sendShared(request: UpstreamRequest, flight: FlightHandle): Promise<Answer> {
+    const deadlineMs = SERVICE_CALL_DEADLINE_MS;
+    const isTransient = (error: unknown): boolean => {
+      if (!defaultIsTransient(error)) return false;
+      if (!(error instanceof McpError)) return true;
+      const now = this.now();
+      const waitMs = retryAfterMs(error.data?.retryAfter, now);
+      if (!Number.isFinite(waitMs)) return true;
+      return flight.shouldRetryAfter(waitMs, error, now);
+    };
+    return withRetry(
+      ({ signal, remainingMs: attemptBudgetMs }) => {
+        flight.attempts += 1;
+        const isFirstAttempt = flight.attempts === 1;
+        const timeoutMs = request.attemptToDeadline
+          ? attemptBudgetMs
+          : Math.min(ATTEMPT_TIMEOUT_MS, attemptBudgetMs);
+        const paced = (pacedSignal: AbortSignal, maxWaitMs: number) =>
+          this.pacer.run(
+            (runSignal) => {
+              if (
+                isFirstAttempt &&
+                request.area &&
+                !flight.dropLateWaiters((b) => this.fitsAttempt(b), LATE)
+              ) {
+                return Promise.resolve(LATE);
+              }
+              flight.sent = true;
+              return this.attempt(request, runSignal, timeoutMs, undefined);
+            },
+            { signal: pacedSignal, maxWaitMs },
+          );
+        if (!request.area) return paced(signal, PACER_MAX_WAIT_MS);
+        const queuedAt = this.now();
+        return this.areaGate.run(
+          (gateSignal) =>
+            paced(gateSignal, Math.max(0, PACER_MAX_WAIT_MS - (this.now() - queuedAt))),
+          { signal, maxWaitMs: PACER_MAX_WAIT_MS },
+        );
+      },
+      {
+        maxRetries: MAX_RETRIES,
+        baseDelayMs: 1000,
+        // No Retry-After cap of its own: isTransient decides which waits are taken.
+        maxDelayMs: deadlineMs,
+        deadlineMs,
+        isTransient,
+        signal: flight.signal,
+        operation: `data.police.uk ${request.method ?? 'GET'} ${request.path}`,
+      },
+    );
   }
 
   /** One paced attempt under its own timeout, combined with the retry loop's signal. */
@@ -1119,7 +1366,7 @@ export class PoliceApiService {
     request: UpstreamRequest,
     signal: AbortSignal,
     timeoutMs: number,
-    ctx: Context,
+    ctx: Context | undefined,
   ): Promise<Answer> {
     const timer = new AbortController();
     const handle = setTimeout(() => timer.abort(), timeoutMs);
@@ -1181,7 +1428,7 @@ export class PoliceApiService {
   private async readAnswer(
     response: Response,
     request: UpstreamRequest,
-    ctx: Context,
+    ctx: Context | undefined,
   ): Promise<Answer> {
     const { status } = response;
     if (status === 200) {
@@ -1224,10 +1471,16 @@ export class PoliceApiService {
     const { statusText: _reasonPhrase, ...fields } = data ?? {};
     const error = new McpError(code, `data.police.uk returned HTTP ${status}.`, fields);
     if (status === 400) {
-      ctx.log.error('data.police.uk rejected a request this server built (HTTP 400)', error, {
-        path: request.path,
-        method: request.method ?? 'GET',
-      });
+      const meta = { path: request.path, method: request.method ?? 'GET' };
+      if (ctx) {
+        ctx.log.error(
+          'data.police.uk rejected a request this server built (HTTP 400)',
+          error,
+          meta,
+        );
+      } else {
+        badRequestMeta.set(error, meta);
+      }
     }
     throw error;
   }
