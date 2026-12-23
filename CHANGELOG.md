@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.3.2](changelog/0.3.x/0.3.2.md) — 2026-12-23
+
+Coalesce concurrent identical data.police.uk reads, flag crimes sharing a persistent_id, and add opt-in usage reporting on @cyanheads/mcp-ts-core 0.13.27
+
 ## [0.3.1](changelog/0.3.x/0.3.1.md) — 2026-11-25
 
 Outcome and street-name filters on the crime, outcome and stop searches, upstream pacing cut to 3 requests a second to end 30-second 429 stalls, and dated BTP and Gloucestershire crime coverage gaps
