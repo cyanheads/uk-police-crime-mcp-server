@@ -1,6 +1,6 @@
 # uk-police-crime-mcp-server - Directory Structure
 
-Generated on: 2026-11-25 08:43:05
+Generated on: 2026-12-23 18:46:01
 
 ```text
 uk-police-crime-mcp-server/
@@ -166,6 +166,7 @@ uk-police-crime-mcp-server/
 │   │       ├── police-api-service.ts
 │   │       ├── raw-schemas.ts
 │   │       ├── records.ts
+│   │       ├── single-flight.ts
 │   │       └── types.ts
 │   └── index.ts
 ├── tests/
@@ -173,7 +174,8 @@ uk-police-crime-mcp-server/
 │   │   ├── police-api-upstream-w3.ts
 │   │   ├── police-api-upstream.ts
 │   │   ├── quote-run-ons.ts
-│   │   └── service-harness.ts
+│   │   ├── service-harness.ts
+│   │   └── shared-persistent-ids.ts
 │   ├── scripts/
 │   │   └── agent-doc-entry.test.ts
 │   ├── services/
@@ -186,6 +188,7 @@ uk-police-crime-mcp-server/
 │   │   ├── police-api-service.force-match.test.ts
 │   │   ├── police-api-service.neighbourhood.test.ts
 │   │   ├── police-api-service.reference.test.ts
+│   │   ├── police-api-service.single-flight.test.ts
 │   │   ├── records-neighbourhood.test.ts
 │   │   └── records.test.ts
 │   ├── shared/
@@ -227,6 +230,7 @@ uk-police-crime-mcp-server/
 ├── server.json
 ├── tsconfig.build.json
 ├── tsconfig.json
+├── tsconfig.scripts.json
 └── vitest.config.ts
 ```
 
