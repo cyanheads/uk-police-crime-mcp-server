@@ -17,6 +17,7 @@ import {
   limitInput,
   lngInput,
   locationIdInput,
+  locationsLimitInput,
   monthInput,
   nameContainsInput,
   neighbourhoodIdInput,
@@ -114,6 +115,7 @@ describe('forceInput', () => {
     ['Devon & Cornwall Police', 'devon-and-cornwall-police'],
     ['Avon&Somerset', 'avon-and-somerset'],
     ['Dyfed-Powys Police', 'dyfed-powys-police'],
+    ['Dyfed‐‑‒–—―− _Powys Police', 'dyfed-powys-police'],
     ['Police Service of Northern Ireland', 'police-service-of-northern-ireland'],
     ['greater--manchester', 'greater-manchester'],
     ['greater - manchester', 'greater-manchester'],
@@ -160,6 +162,7 @@ describe('forceInput', () => {
 
     it.each([
       'Devon & Cornwall Police',
+      'Dyfed‐‑‒–—―−Powys Police',
       'leicestershire',
       ' kent ',
       'West\tYorkshire',
@@ -302,6 +305,14 @@ describe('categoryInput', () => {
   it('does not constrain the characters (matching is against the cached vocabulary)', () => {
     expect(accepted(categoryInput, 'anything goes!')).toBe('anything goes!');
   });
+});
+
+it.each([
+  ['name_contains', nameContainsInput],
+  ['street_name_contains', streetNameContainsInput],
+] as const)('%s reports only the length violation above the limit', (_name, schema) => {
+  expect(rejected(schema, '!'.repeat(100)).map((issue) => issue.code)).toEqual(['custom']);
+  expect(rejected(schema, '!'.repeat(101)).map((issue) => issue.code)).toEqual(['too_big']);
 });
 
 describe('nameContainsInput', () => {
@@ -552,6 +563,17 @@ describe('polygonInput', () => {
     const issues = rejected(polygonInput, value);
     expect(issues).toHaveLength(1);
     expect(issues[0]?.path).toEqual(path);
+  });
+});
+
+describe('locationsLimitInput', () => {
+  it('lets the handler disclose a clamp without advertising a hard maximum', () => {
+    expect(accepted(locationsLimitInput, undefined)).toBe(10);
+    expect(accepted(locationsLimitInput, 4001)).toBe(4001);
+    const schema = z.toJSONSchema(locationsLimitInput, { io: 'input' });
+    expect(schema).toMatchObject({ type: 'integer', minimum: 1, default: 10 });
+    expect(schema.maximum).toBeUndefined();
+    for (const invalid of [0, -1, 1.1, 'five']) rejected(locationsLimitInput, invalid);
   });
 });
 

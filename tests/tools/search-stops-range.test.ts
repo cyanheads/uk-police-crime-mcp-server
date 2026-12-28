@@ -14,7 +14,7 @@ import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { describe, expect, it } from 'vitest';
 import type { z } from 'zod';
 import { searchStopsTool } from '@/mcp-server/tools/definitions/search-stops.tool.js';
-import { RANGE_MAX_WEIGHT } from '@/services/police-api/police-api-service.js';
+import { RANGE_MAX_WEIGHT } from '@/services/police-api/area-limits.js';
 import {
   boundaryBody,
   emptyArrayOk,
@@ -91,9 +91,11 @@ const ONE_MONTH_KEYS = [
   'data_note',
   'filters',
   'force_published',
+  'locations_total',
   'month',
   'shown',
   'stops',
+  'top_locations',
   'total',
   'truncated',
   'unfiltered_total',
@@ -135,7 +137,7 @@ describe('ukcrime_search_stops over a month range', () => {
         ...POINT,
         month_from: '2026-06',
         month: '2026-07',
-        limit: 10_000,
+        limit: 200,
         offset,
       });
       const out = data(result);
@@ -173,14 +175,18 @@ describe('ukcrime_search_stops over a month range', () => {
     );
 
   describe('one month (no month_from): the result shape and the requests sent', () => {
-    it('point: the same keys, one stops request for the month, one locate, the one-month heading and publication line', async () => {
+    it('point: the same keys, one stops request for the month, five point samples, the one-month heading and publication line', async () => {
       h.upstream.route('GET', STREET, jsonOk(stopsBody()));
       locates();
       const result = await call({ ...POINT, month: '2026-07' });
       expect(Object.keys(result.structuredContent ?? {}).sort()).toEqual(ONE_MONTH_KEYS);
       expect(requests()).toEqual([
         'GET /crimes-street-dates ',
+        'GET /locate-neighbourhood q=52.615527%2C-1.130000',
+        'GET /locate-neighbourhood q=52.629998%2C-1.106155',
+        'GET /locate-neighbourhood q=52.629998%2C-1.153845',
         'GET /locate-neighbourhood q=52.630000%2C-1.130000',
+        'GET /locate-neighbourhood q=52.644473%2C-1.130000',
         'GET /stops-street lat=52.630000&lng=-1.130000&date=2026-07',
       ]);
       const markdown = text(result);
@@ -220,7 +226,7 @@ describe('ukcrime_search_stops over a month range', () => {
       expect(error.code).toBe(JsonRpcErrorCode.ValidationError);
       expect(error.data.reason).toBe('month_out_of_range');
       expect(error.message).toBe(
-        'month_from 2023-08 is before 2023-09, the earliest month data.police.uk still serves.',
+        "month_from 2023-08 is before 2023-09, the earliest month the API serves. For force-wide crime history from 2010-12, use ukcrime_search_crimes with area 'force'.",
       );
       expect(h.upstream.count(FORCE_ROUTE)).toBe(0);
     });
@@ -325,7 +331,7 @@ describe('ukcrime_search_stops over a month range', () => {
         Object.entries(COUNTS).map(([month, n]) => [month, jsonOk(stopsIn(month, n))]),
       );
 
-    it('12 months: one request a month (at most two in flight) and one locate; totals, flags, breakdowns and rows over the range in datetime order, on both surfaces', async () => {
+    it('12 months: one request a month (at most two in flight) and five point samples; totals, flags, breakdowns and rows over the range in datetime order, on both surfaces', async () => {
       const tracked = trackInFlight(1000, perMonth(yearOf()));
       h.upstream.route('GET', STREET, tracked.respond);
       locates();
@@ -342,6 +348,8 @@ describe('ukcrime_search_stops over a month range', () => {
       expect(out.unplaced).toBe(0);
       expect(out.force_published).toBe(true);
       expect(out.by_type).toEqual([{ value: 'Person search', count: 16 }]);
+      expect(out.locations_total).toBe(1);
+      expect(out.top_locations).toMatchObject([{ count: 16 }]);
       expect(out.stops.map((stop) => stop.datetime)).toEqual(
         Object.entries(COUNTS).flatMap(([month, n]) =>
           Array.from(
@@ -352,7 +360,7 @@ describe('ukcrime_search_stops over a month range', () => {
       );
       expect(out.notice).toBeUndefined();
       expect([...asked()].sort()).toEqual(Object.keys(COUNTS));
-      expect(h.upstream.count('/locate-neighbourhood')).toBe(1);
+      expect(h.upstream.count('/locate-neighbourhood')).toBe(5);
       expect(tracked.peak()).toBe(2);
 
       const markdown = text(result);
@@ -433,7 +441,7 @@ describe('ukcrime_search_stops over a month range', () => {
       );
 
       expect(asked()).toHaveLength(2);
-      expect(h.upstream.count('/locate-neighbourhood')).toBe(1);
+      expect(h.upstream.count('/locate-neighbourhood')).toBe(5);
     });
   });
 

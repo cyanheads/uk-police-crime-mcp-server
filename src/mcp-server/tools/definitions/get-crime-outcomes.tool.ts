@@ -77,12 +77,10 @@ const UNAVAILABLE_BY_REASON: ReadonlyMap<string, string> = new Map([
 
 /**
  * Why one lookup failed, written from the error's code, `reason`, HTTP status
- * and `retryAfter` alone (the wait in the service's wording, either header
- * form), so no upstream status text or internal message reaches
- * `failed[].error`. `at` is when the lookup failed: the wait is named as of
- * then, the instant the service's own hint names it from.
+ * and `retryAfter` alone, so no upstream status text or internal message
+ * reaches `failed[].error`.
  */
-function lookupFailure(error: unknown, at: number): string {
+function lookupFailure(error: unknown): string {
   if (!(error instanceof McpError)) return 'The lookup failed unexpectedly.';
   const { reason, retryAfter, status } = error.data ?? {};
   const http = typeof status === 'number' ? ` (HTTP ${status})` : '';
@@ -92,7 +90,7 @@ function lookupFailure(error: unknown, at: number): string {
         reason === 'pacer_shed'
           ? 'Too many requests to data.police.uk were queued'
           : 'data.police.uk rate-limited the lookup';
-      const wait = callAgainAfter(retryAfter, at);
+      const wait = callAgainAfter(retryAfter);
       return wait ? `${what}; ${wait}.` : `${what}.`;
     }
     case JsonRpcErrorCode.Timeout:
@@ -115,8 +113,8 @@ function lookupFailure(error: unknown, at: number): string {
  * {@link lookupFailure}'s text as the message. The original rides as `cause`,
  * which only the server's own log reads.
  */
-function allFailed(error: unknown, at: number): McpError {
-  const message = lookupFailure(error, at);
+function allFailed(error: unknown): McpError {
+  const message = lookupFailure(error);
   if (!(error instanceof McpError)) {
     return new McpError(JsonRpcErrorCode.InternalError, message, undefined, { cause: error });
   }
@@ -195,10 +193,10 @@ const OutputSchema = z.object({
 
 type CrimeOutcomesOutput = z.infer<typeof OutputSchema>;
 
-/** One id's lookup: its answer, or why it failed and when, the instant every text about it names its wait from. */
+/** One id's lookup, including the wait reported at the time of failure. */
 type LookupResult =
   | { readonly id: string; readonly lookup: Lookup<CrimeHistory> }
-  | { readonly at: number; readonly error: unknown; readonly id: string };
+  | { readonly error: unknown; readonly id: string };
 
 export const getCrimeOutcomesTool = tool('ukcrime_get_crime_outcomes', {
   title: 'Get UK Crime Outcome Histories',
@@ -299,7 +297,7 @@ export const getCrimeOutcomesTool = tool('ukcrime_get_crime_outcomes', {
       for (const [index, id] of pending) {
         results[index] = await service.getCrimeHistory(id, ctx, budget).then(
           (lookup) => ({ id, lookup }),
-          (error: unknown) => ({ id, error, at: Date.now() }),
+          (error: unknown) => ({ id, error }),
         );
       }
     };
@@ -309,11 +307,11 @@ export const getCrimeOutcomesTool = tool('ukcrime_get_crime_outcomes', {
     const crimes: CrimeOutcomesOutput['crimes'] = [];
     const notFound: string[] = [];
     const failed: CrimeOutcomesOutput['failed'] = [];
-    const failures: { readonly at: number; readonly error: unknown }[] = [];
+    const failures: { readonly error: unknown }[] = [];
     for (const result of results) {
       if ('error' in result) {
         failures.push(result);
-        failed.push({ persistent_id: result.id, error: lookupFailure(result.error, result.at) });
+        failed.push({ persistent_id: result.id, error: lookupFailure(result.error) });
       } else if (result.lookup.kind === 'miss') {
         notFound.push(result.id);
       } else {
@@ -332,7 +330,7 @@ export const getCrimeOutcomesTool = tool('ukcrime_get_crime_outcomes', {
     }
     // Every lookup failing reads as an outage, not as an empty success.
     const [first] = failures;
-    if (first && failures.length === results.length) throw allFailed(first.error, first.at);
+    if (first && failures.length === results.length) throw allFailed(first.error);
     if (failures.length > 0) {
       ctx.log.warning('Some crime outcome lookups failed', {
         failed: failures.length,

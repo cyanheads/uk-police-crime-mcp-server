@@ -385,6 +385,7 @@ describe('PoliceApiService reference methods', () => {
       ['a slug written with spaces', 'anti social behaviour', 'anti-social-behaviour'],
       ['a display name written with hyphens', 'violence-and-sexual-offences', 'violent-crime'],
       ['mixed runs of spaces, underscores and hyphens', 'vehicle _-crime', 'vehicle-crime'],
+      ['slash and Unicode dashes', 'vehicle /‐‑‒–—―− _crime', 'vehicle-crime'],
     ])('findCategory matches %s', async (_name, input, slug) => {
       const found = await settle(h.service.findCategory(input, h.ctx, h.budget()));
       expect(found?.slug).toBe(slug);

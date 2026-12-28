@@ -24,10 +24,13 @@ import {
   resolveTarget,
   type UnknownNeighbourhood,
 } from '@/services/police-api/area.js';
+import { RANGE_MAX_WEIGHT } from '@/services/police-api/area-limits.js';
 import {
+  type AreaAnswer,
   type AreaQuery,
+  type Late,
+  locateKey,
   type PoliceApiService,
-  RANGE_MAX_WEIGHT,
 } from '@/services/police-api/police-api-service.js';
 import { compareText } from '@/services/police-api/records.js';
 import type {
@@ -145,7 +148,7 @@ export function monthFailureMessage(
   const month = field ? `${field} ${resolution.month}` : resolution.month;
   return resolution.kind === 'not_published'
     ? `${month} is not published yet; the latest published month is ${resolution.availability.latest}.`
-    : `${month} is before ${resolution.availability.earliest}, the earliest month data.police.uk still serves.`;
+    : `${month} is before ${resolution.availability.earliest}, the earliest month the API serves. For force-wide crime history from 2010-12, use ukcrime_search_crimes with area 'force'.`;
 }
 
 // --- Month ranges -------------------------------------------------------------------
@@ -207,7 +210,7 @@ const monthRejected = (
 
 /**
  * Resolves `month` (omitted → the latest published month), then `month_from`
- * when given, before any area request: each must lie in the published window
+ * when given, before any area request: each must lie in the API or requested archive window
  * (never clipped to it), and `month_from` may not follow `month` or make the
  * range longer than {@link RANGE_MAX_MONTHS} months. With `month` omitted the
  * span depends on the latest month, so this is a handler check, not a schema
@@ -219,15 +222,31 @@ export async function resolveMonthWindow(
   service: PoliceApiService,
   ctx: Context,
   budget: CallBudget,
+  source: 'api' | 'archive' = 'api',
 ): Promise<MonthWindowCheck> {
-  const end = await service.resolveMonth(month, ctx, budget);
-  if (end.kind !== 'ok') return monthRejected(end);
+  const resolve = async (date: string | undefined): Promise<MonthResolution> => {
+    const result = await service.resolveMonth(date, ctx, budget);
+    if (source !== 'archive' || result.kind !== 'out_of_range') return result;
+    return result.month >= '2010-12' ? { ...result, kind: 'ok', defaulted: false } : result;
+  };
+  const reject = (
+    result: Exclude<MonthResolution, { kind: 'ok' }>,
+    field?: string,
+  ): MonthWindowCheck =>
+    source === 'archive' && result.kind === 'out_of_range'
+      ? {
+          kind: 'month_out_of_range',
+          message: `${field ? `${field} ` : ''}${result.month} is before 2010-12, the earliest month in the crime archive.`,
+        }
+      : monthRejected(result, field);
+  const end = await resolve(month);
+  if (end.kind !== 'ok') return reject(end);
   if (monthFrom === undefined) {
     const { availability, defaulted } = end;
     return { kind: 'ok', availability, defaulted, month: end.month, months: [end.month] };
   }
-  const start = await service.resolveMonth(monthFrom, ctx, budget);
-  if (start.kind !== 'ok') return monthRejected(start, 'month_from');
+  const start = await resolve(monthFrom);
+  if (start.kind !== 'ok') return reject(start, 'month_from');
   const span = monthNumber(end.month) - monthNumber(monthFrom) + 1;
   if (span < 1) {
     return {
@@ -285,7 +304,7 @@ const inCoverageBox = ({ latitude, longitude }: MapPoint): boolean =>
 /** One `/locate-neighbourhood` answer: `found`, or `miss` (outside coverage). */
 type Located = Lookup<LocatedNeighbourhood>;
 
-/** The lookups an area run made: one for a point or a location's map point, one per sample point for a polygon. */
+/** Lookup results for a point, polygon or location. */
 interface AreaLookups {
   /** A requested lookup failed or was skipped when its supplemental budget ran out. */
   readonly coverageLookupIncomplete?: true;
@@ -294,8 +313,12 @@ interface AreaLookups {
    * when the lookup failed, and for a location with no record carrying a map point.
    */
   readonly located?: Located;
+  /** Display names for located forces share the remaining lookup time. */
+  readonly lookupBudget?: CallBudget;
+  /** Point samples also include the centre, whose answer alone feeds the area echo. */
+  readonly pointSamples?: true;
   /**
-   * A polygon's sample-point lookups in {@link samplePoints} order, `undefined`
+   * Point or polygon sample lookups in request order, `undefined`
    * where one failed; empty when no vertex lies in the coverage box. Absent for
    * other arms.
    */
@@ -324,10 +347,6 @@ export type AreaRun<T> =
       readonly target: AreaTarget;
     });
 
-/** A point as `/locate-neighbourhood` is sent and cached: `lat,lng` at 6 dp. */
-const locateKey = ({ latitude, longitude }: MapPoint): string =>
-  `${latitude.toFixed(6)},${longitude.toFixed(6)}`;
-
 /**
  * The points that locate a polygon's forces: the bounding-box centre (it can
  * fall in a force no vertex reaches, such as one enclosed by the ring), then
@@ -349,7 +368,7 @@ export function samplePoints(vertices: readonly MapPoint[]): MapPoint[] {
   };
   const seen = new Set<string>();
   return [centre, north, south, east, west].filter((point) => {
-    const key = locateKey(point);
+    const key = locateKey(point.latitude, point.longitude);
     if (seen.has(key)) return false;
     seen.add(key);
     return true;
@@ -386,7 +405,7 @@ async function locateQuietly(
 }
 
 /**
- * Locates a polygon's sample points. The shared pacer bounds requests in flight
+ * Locates a point or polygon's sample points. The shared pacer bounds requests in flight
  * process-wide, not per call, so workers sharing one iterator keep this call to
  * {@link SAMPLE_LOCATES_IN_FLIGHT} lookups queued or in flight.
  */
@@ -395,16 +414,42 @@ async function locateSamples(
   service: PoliceApiService,
   ctx: Context,
   budget: CallBudget,
+  admit = true,
 ): Promise<(Located | undefined)[]> {
   const pending = points.entries();
   const lookups: (Located | undefined)[] = [];
   const worker = async () => {
     for (const [index, point] of pending) {
-      lookups[index] = await locateQuietly(point, service, ctx, budget);
+      ctx.signal.throwIfAborted();
+      lookups[index] =
+        admit || service.canReuseLocate(point)
+          ? await locateQuietly(point, service, ctx, budget)
+          : undefined;
     }
   };
   await Promise.all(Array.from({ length: SAMPLE_LOCATES_IN_FLIGHT }, worker));
   return lookups;
+}
+
+/** One statute mile on a sphere of mean Earth radius, at the four cardinal bearings. */
+function circleEdges(lat: number, lng: number): MapPoint[] {
+  const degrees = 180 / Math.PI;
+  const latitude = lat / degrees;
+  const arc = 1609.344 / 6_371_000;
+  return [0, 180, 90, 270].map((bearing) => {
+    const direction = bearing / degrees;
+    const destination = Math.asin(
+      Math.sin(latitude) * Math.cos(arc) + Math.cos(latitude) * Math.sin(arc) * Math.cos(direction),
+    );
+    const delta = Math.atan2(
+      Math.sin(direction) * Math.sin(arc) * Math.cos(latitude),
+      Math.cos(arc) - Math.sin(latitude) * Math.sin(destination),
+    );
+    return {
+      latitude: destination * degrees,
+      longitude: ((lng + delta * degrees + 540) % 360) - 180,
+    };
+  });
 }
 
 /** The lookups a point or polygon search sends beside its area query, all inside {@link LOCATE_BUDGET_MS}. */
@@ -415,19 +460,25 @@ async function locateBeside(
   callBudget: CallBudget,
 ): Promise<AreaLookups> {
   const budget = service.narrowBudget(callBudget, LOCATE_BUDGET_MS);
-  if (spec.kind === 'point') {
-    const located = await locateQuietly(
-      { latitude: spec.lat, longitude: spec.lng },
-      service,
-      ctx,
-      budget,
-    );
-    return located ? { located } : { coverageLookupIncomplete: true };
-  }
-  if (spec.kind === 'polygon') {
-    const samples = await locateSamples(samplePoints(spec.vertices), service, ctx, budget);
+  if (spec.kind === 'point' || spec.kind === 'polygon') {
+    let samples: (Located | undefined)[];
+    if (spec.kind === 'point') {
+      const centre = { latitude: spec.lat, longitude: spec.lng };
+      const edges = circleEdges(spec.lat, spec.lng);
+      samples = await service.sampleCircle(centre, edges, async (admit) => {
+        const located = await locateQuietly(centre, service, ctx, budget);
+        const sampled = await locateSamples(edges, service, ctx, budget, admit);
+        return [located, ...sampled];
+      });
+    } else {
+      samples = await locateSamples(samplePoints(spec.vertices), service, ctx, budget);
+    }
     return {
+      lookupBudget: budget,
       samples,
+      ...(spec.kind === 'point'
+        ? { pointSamples: true as const, ...(samples[0] ? { located: samples[0] } : {}) }
+        : {}),
       ...(samples.includes(undefined) ? { coverageLookupIncomplete: true as const } : {}),
     };
   }
@@ -448,13 +499,9 @@ async function locateRecords<T>(
   for (const record of records) {
     const point = mapPointOf(record);
     if (!point) continue;
-    const located = await locateQuietly(
-      point,
-      service,
-      ctx,
-      service.narrowBudget(budget, LOCATE_BUDGET_MS),
-    );
-    return located ? { located } : { coverageLookupIncomplete: true };
+    const lookupBudget = service.narrowBudget(budget, LOCATE_BUDGET_MS);
+    const located = await locateQuietly(point, service, ctx, lookupBudget);
+    return located ? { located, lookupBudget } : { coverageLookupIncomplete: true, lookupBudget };
   }
   return {};
 }
@@ -549,11 +596,10 @@ export type RangeRun<T> =
  * wins (a failure rethrows, a 404 is `unknown_location`), and either outranks
  * a stop, which is returned.
  */
-async function fetchMonths<T>(
+export async function fetchMonths<T>(
   months: readonly string[],
-  query: (month: string) => AreaQuery<T>,
+  query: (month: string) => Promise<AreaAnswer<T> | Late>,
   service: PoliceApiService,
-  ctx: Context,
   budget: CallBudget,
 ): Promise<
   | { readonly kind: 'ok'; readonly months: MonthRecords<T>[] }
@@ -588,7 +634,7 @@ async function fetchMonths<T>(
       }
       inFlight += 1;
       try {
-        const answer = await service.queryRangeMonth(query(month), ctx, budget);
+        const answer = await query(month);
         if (answer.kind === 'miss') {
           failure ??= 'miss';
           return;
@@ -635,7 +681,12 @@ async function runAreaRange<T>(
   const target = await resolveTarget(spec, service, ctx, budget);
   if (target.kind === 'unknown_neighbourhood') return target;
   const [fetched, beside] = await Promise.all([
-    fetchMonths(months, (month) => build(target.value, month), service, ctx, budget),
+    fetchMonths(
+      months,
+      (month) => service.queryRangeMonth(build(target.value, month), ctx, budget),
+      service,
+      budget,
+    ),
     locateBeside(spec, service, ctx, budget),
   ]);
   if (fetched.kind !== 'ok') return fetched;
@@ -804,19 +855,18 @@ export function pageOf<T>(
  * The lower-cased `persistent_id`s carried by at least two distinct crime `id`s
  * across `crimes`. Absent or blank `persistent_id`s are ignored, and multiple
  * entries for the same `crime.id` (such as several outcomes for one crime) do
- * not count as shared.
+ * not count as shared. Each archive row is distinct and lacks a numeric id.
  */
 export function sharedPersistentIds(
-  crimes: Iterable<{ readonly id: string; readonly persistent_id?: string | undefined }>,
+  crimes: Iterable<{ readonly id?: string; readonly persistent_id?: string | undefined }>,
 ): ReadonlySet<string> {
-  const firstId = new Map<string, string>();
+  const firstId = new Map<string, string | undefined>();
   const shared = new Set<string>();
   for (const crime of crimes) {
     const pid = crime.persistent_id?.trim().toLowerCase();
     if (!pid) continue;
-    const seen = firstId.get(pid);
-    if (seen === undefined) firstId.set(pid, crime.id);
-    else if (seen !== crime.id) shared.add(pid);
+    if (!firstId.has(pid)) firstId.set(pid, crime.id);
+    else if (crime.id === undefined || firstId.get(pid) !== crime.id) shared.add(pid);
   }
   return shared;
 }
@@ -859,7 +909,7 @@ export function partialLocateNote(run: AreaForces): string | undefined {
   if (run.forces.length === 0 || samples.length === 0) {
     return 'Coverage could not be checked because the force lookup failed or ran out of time; records are retained, but coverage gaps may be missing. Search again to retry the lookup.';
   }
-  return `The force at ${failed} of this polygon's ${samples.length} sample points could not be looked up, so the forces named here may not be all it falls in; search again to retry the lookup.`;
+  return `The force at ${failed} of this ${run.pointSamples ? 'circle' : 'polygon'}'s ${samples.length} sample points could not be looked up, so the forces named here may not be all it falls in; search again to retry the lookup.`;
 }
 
 /** Most values a zero-hit clause lists, the rest counted. */

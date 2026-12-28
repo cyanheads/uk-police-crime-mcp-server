@@ -214,7 +214,7 @@ describe('PoliceApiService neighbourhood and crime-history reads', () => {
       h.upstream.route('GET', path, rateLimited('2'));
       const error = await failure(call(h.service, h.ctx, h.budget()));
       expect(error.code).toBe(JsonRpcErrorCode.RateLimited);
-      expect(error.data).toMatchObject({ retryAfter: '2' });
+      expect(error.data).toMatchObject({ retryAfter: 2 });
     });
 
     it('fails unreadable_response, retried, on a 200 HTML body', async () => {

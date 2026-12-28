@@ -234,7 +234,7 @@ describe('monthFailureMessage', () => {
     const resolution = await settle(h.service.resolveMonth('2023-08', h.ctx, h.budget()));
     if (resolution.kind !== 'out_of_range') throw new Error(`got ${resolution.kind}`);
     expect(monthFailureMessage(resolution)).toBe(
-      '2023-08 is before 2023-09, the earliest month data.police.uk still serves.',
+      "2023-08 is before 2023-09, the earliest month the API serves. For force-wide crime history from 2010-12, use ukcrime_search_crimes with area 'force'.",
     );
   });
 });
@@ -272,6 +272,8 @@ describe('runAreaQuery', () => {
       h.upstream.route('GET', '/locate-neighbourhood', held(jsonOk(locateBody())));
       const pending = startCrimes(POINT);
       await untilReal(() => h.upstream.calls.length === 2);
+      expect(h.upstream.count('/locate-neighbourhood')).toBe(1);
+      expect(h.upstream.count('/crimes-street/all-crime')).toBe(1);
       release();
       const run = await settle(pending);
       if (run.kind !== 'ok') throw new Error(`got ${run.kind}`);
@@ -279,7 +281,7 @@ describe('runAreaQuery', () => {
       expect(run.target).toBe(POINT);
       expect(run.located).toEqual(FOUND);
       expect(run.forces).toEqual(['leicestershire']);
-      expect(run).not.toHaveProperty('samples');
+      expect(run.samples).toEqual([FOUND, FOUND, FOUND, FOUND, FOUND]);
       expect(h.upstream.callsTo('/locate-neighbourhood')[0]?.query.get('q')).toBe(
         '52.630000,-1.130000',
       );
@@ -292,9 +294,15 @@ describe('runAreaQuery', () => {
         await new Promise((resolve) => setTimeout(resolve, 5000));
         return jsonOk(crimesBody())(request);
       });
-      h.upstream.route('GET', '/locate-neighbourhood', jsonOk(locateBody()));
+      // Hold the centre so the edge workers have not started as we check the two primary reads.
+      h.upstream.route('GET', '/locate-neighbourhood', async (request) => {
+        await new Promise((resolve) => setTimeout(resolve, 500));
+        return jsonOk(locateBody())(request);
+      });
       const pending = startCrimes(POINT);
       await untilReal(() => h.upstream.calls.length === 2);
+      expect(h.upstream.count('/locate-neighbourhood')).toBe(1);
+      expect(h.upstream.count('/crimes-street/all-crime')).toBe(1);
       const run = await settle(pending);
       expect(run.kind).toBe('ok');
       const locate = h.upstream.callsTo('/locate-neighbourhood')[0];
@@ -312,7 +320,7 @@ describe('runAreaQuery', () => {
       expect(run.records).toEqual([]);
     });
 
-    it('degrades quietly when the locate fails: ok without located, one warning logged', async () => {
+    it('degrades quietly when the locate fails: ok without located, one warning per sample', async () => {
       h.upstream.route('GET', '/crimes-street/all-crime', jsonOk(crimesBody()));
       h.upstream.route('GET', '/locate-neighbourhood', status(500));
       const run = await crimes(POINT);
@@ -323,7 +331,7 @@ describe('runAreaQuery', () => {
       const warnings = (h.ctx.log as MockContextLogger).calls.filter(
         (call) => call.level === 'warning',
       );
-      expect(warnings).toHaveLength(1);
+      expect(warnings).toHaveLength(5);
       expect(warnings[0]?.msg).toBe('Point lookup failed; searching without the located force');
       expect(warnings[0]?.data).toMatchObject({ error: expect.any(String) });
     });
@@ -363,14 +371,16 @@ describe('runAreaQuery', () => {
       expect(Date.now() - start).toBeLessThanOrEqual(10_500);
     });
 
-    it('waits out no Retry-After for a locate: a 429 asking for 5 s degrades after one request', async () => {
+    it('waits out no Retry-After for a locate: a 429 asking for 5 s never retries the same sample', async () => {
       h.upstream.route('GET', '/crimes-street/all-crime', jsonOk(crimesBody()));
       h.upstream.route('GET', '/locate-neighbourhood', status(429, '5'));
       const run = await crimes(POINT);
       if (run.kind !== 'ok') throw new Error(`got ${run.kind}`);
       expect(run).not.toHaveProperty('located');
       expect(run.records).toHaveLength(7);
-      expect(h.upstream.count('/locate-neighbourhood')).toBe(1);
+      const lookups = h.upstream.callsTo('/locate-neighbourhood');
+      expect(new Set(lookups.map((c) => c.query.get('q'))).size).toBe(lookups.length);
+      expect(lookups[0]?.query.get('q')).toBe('52.630000,-1.130000');
     });
 
     it('rethrows a locate failure when the call was cancelled while the locate was in flight', async () => {
@@ -380,6 +390,8 @@ describe('runAreaQuery', () => {
       h.upstream.route('GET', '/locate-neighbourhood', hang);
       const pending = startCrimes(POINT, 'all-crime', ctx);
       await untilReal(() => h.upstream.calls.length === 2);
+      expect(h.upstream.count('/locate-neighbourhood')).toBe(1);
+      expect(h.upstream.count('/crimes-street/all-crime')).toBe(1);
       // The area query has long since answered when the caller cancels.
       setTimeout(() => controller.abort(), 1000);
       const error = await settle(pending).catch((e: unknown) => e);
@@ -655,9 +667,12 @@ describe('runAreaQuery', () => {
     it('sends no further lookup or query for a repeated polygon (both cached)', async () => {
       h.upstream.route('POST', '/crimes-street/all-crime', jsonOk(crimesBody()));
       h.upstream.route('GET', '/locate-neighbourhood', straddleAnswers());
+      const firstDeadline = Date.now() + 10_000;
       const first = await crimes(STRADDLE);
+      const secondDeadline = Date.now() + 10_000;
       const second = await crimes(STRADDLE);
-      expect(second).toEqual(first);
+      expect(first).toMatchObject({ lookupBudget: { deadlineAt: firstDeadline } });
+      expect(second).toEqual({ ...first, lookupBudget: { deadlineAt: secondDeadline } });
       expect(h.upstream.count('/locate-neighbourhood')).toBe(4);
       expect(h.upstream.count('/crimes-street/all-crime')).toBe(1);
     });

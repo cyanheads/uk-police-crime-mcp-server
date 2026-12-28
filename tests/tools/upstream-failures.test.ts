@@ -452,11 +452,11 @@ describe('upstream failures that outlast the retries, on every tool', () => {
       expect(error.data).toMatchObject({
         reason: 'rate_limited',
         retryable: true,
-        retryAfter: '30',
+        retryAfter: 30,
         recovery: { hint: RATE_LIMITED_HINT(30) },
       });
       expect(text(result)).toContain(`Recovery: ${RATE_LIMITED_HINT(30)}`);
-      expect(text(result)).toContain('(reason rate_limited · retryable · retry after `30`)');
+      expect(text(result)).toContain('(reason rate_limited · retryable · retry after 30 s)');
       const [first, second] = h.upstream.callsTo(c.path);
       expect(h.upstream.count(c.path)).toBe(2);
       expect((second?.at ?? 0) - (first?.at ?? 0)).toBeGreaterThanOrEqual(30_000);
@@ -830,11 +830,11 @@ describe('upstream failures that outlast the retries, on every tool', () => {
       recovery: { hint: SHED_HINT(retryAfter) },
     });
     expect(text(result)).toContain(`Recovery: ${SHED_HINT(retryAfter)}`);
-    expect(text(result)).toContain(`(reason pacer_shed · retryable · retry after ${retryAfter})`);
+    expect(text(result)).toContain(`(reason pacer_shed · retryable · retry after ${retryAfter} s)`);
     expect(JSON.stringify(result)).not.toContain('data-police-uk');
   });
 
-  it('ukcrime_search_crimes: the shed search, called again with the same input once its retryAfter has passed, answers on one request', async () => {
+  it('ukcrime_search_crimes: the shed search, called again with the same input once its retryAfter has passed, retries one area request and only the edges skipped in the burst', async () => {
     h.upstream.route('GET', '/locate-neighbourhood', jsonOk(locateBody()));
     h.upstream.route('GET', '/crimes-street/all-crime', delayed(25_000, emptyArrayOk));
     const inputs = [0, 1, 2, 3].map((i) => ({ ...POINT, lat: 52.6 + i / 100 }));
@@ -860,9 +860,26 @@ describe('upstream failures that outlast the retries, on every tool', () => {
     const again = await settle(runToolContract(searchCrimesTool, shedInput), STEP_MS);
     expect(again.isError, JSON.stringify(again.structuredContent)).toBeFalsy();
     expect(again.structuredContent).toMatchObject({ total: 1, crimes: [{ id: '100000001' }] });
+    const retried = h.upstream.calls.slice(sentBefore);
     expect(
-      h.upstream.calls.slice(sentBefore).map((sent) => `${sent.path} lat=${sent.query.get('lat')}`),
+      retried
+        .filter((sent) => sent.path !== '/locate-neighbourhood')
+        .map((sent) => `${sent.path} lat=${sent.query.get('lat')}`),
     ).toEqual([`/crimes-street/all-crime lat=${lat}`]);
+    // One original sweep plus four centres. A shed call that owned the sweep already has all five answers.
+    const initial = h.upstream.calls
+      .slice(0, sentBefore)
+      .filter((sent) => sent.path === '/locate-neighbourhood');
+    expect(initial).toHaveLength(8);
+    const retrySamples = retried.filter((sent) => sent.path === '/locate-neighbourhood');
+    const hadEdges = initial.some(
+      (sent) =>
+        Math.abs(Number(sent.query.get('q')?.split(',')[0]) - shedInput.lat - 0.014473) < 0.000001,
+    );
+    expect(retrySamples).toHaveLength(hadEdges ? 0 : 4);
+    const samples = [...initial, ...retrySamples].map((sent) => sent.query.get('q'));
+    expect(new Set(samples).size).toBe(samples.length);
+    expect(again.structuredContent).toMatchObject({ force_published: true });
     expect(areaRequestsAtLat()).toHaveLength(1);
   });
 });

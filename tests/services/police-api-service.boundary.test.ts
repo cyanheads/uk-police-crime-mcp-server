@@ -699,7 +699,7 @@ describe('PoliceApiService request boundary', () => {
       expect(error.data).toMatchObject({
         reason: 'rate_limited',
         retryable: true,
-        retryAfter: '60',
+        retryAfter: 60,
         status: 429,
         recovery: { hint: RATE_LIMITED_HINT(60) },
       });
@@ -735,7 +735,7 @@ describe('PoliceApiService request boundary', () => {
         expect(error.data).toMatchObject({
           reason: 'rate_limited',
           retryable: true,
-          retryAfter: seconds,
+          retryAfter: Number(seconds),
           recovery: { hint: RATE_LIMITED_HINT(Number(seconds)) },
         });
         expect(h.upstream.count('/forces')).toBe(1);
@@ -825,7 +825,7 @@ describe('PoliceApiService request boundary', () => {
       expect(error.data).toMatchObject({
         reason: 'rate_limited',
         retryable: true,
-        retryAfter: '30',
+        retryAfter: 30,
         status: 429,
         recovery: { hint: RATE_LIMITED_HINT(30) },
       });
@@ -844,13 +844,13 @@ describe('PoliceApiService request boundary', () => {
       expect((second?.at ?? 0) - (first?.at ?? 0)).toBeLessThan(30_500);
     });
 
-    it('names an HTTP-date Retry-After in seconds when it does not fit, keeping the raw header', async () => {
+    it('returns an HTTP-date Retry-After in whole seconds when it does not fit', async () => {
       h.upstream.route('GET', '/forces', rateLimitedUntil(30_000));
       const error = await failure(h.service.getForces(h.ctx, h.budget()));
       expect(error.data).toMatchObject({
         reason: 'rate_limited',
         retryable: true,
-        retryAfter: expect.stringMatching(/ GMT$/),
+        retryAfter: 30,
         recovery: { hint: RATE_LIMITED_HINT(30) },
       });
       expect(h.upstream.count('/forces')).toBe(2);
@@ -908,11 +908,11 @@ describe('PoliceApiService request boundary', () => {
       expect((other?.at ?? 0) - (first?.at ?? 0)).toBeGreaterThanOrEqual(5000);
     });
 
-    it('shows the 429 header on the error when attempts run out on short waits', async () => {
+    it('reports the 429 wait in seconds when attempts run out on short waits', async () => {
       h.upstream.route('GET', '/forces', rateLimited('2'));
       const error = await failure(h.service.getForces(h.ctx, h.budget()));
       expect(error.data).toMatchObject({
-        retryAfter: '2',
+        retryAfter: 2,
         retryAttempts: 3,
         reason: 'rate_limited',
         recovery: { hint: RATE_LIMITED_HINT(2) },
@@ -952,7 +952,7 @@ describe('PoliceApiService request boundary', () => {
           reason: 'upstream_unavailable',
           retryable: true,
           status: 503,
-          retryAfter: '30',
+          retryAfter: 30,
           recovery: { hint: UNAVAILABLE_HINT(30) },
         });
         const [first, second] = h.upstream.callsTo('/forces');
@@ -972,7 +972,7 @@ describe('PoliceApiService request boundary', () => {
           reason: 'upstream_unavailable',
           retryable: true,
           retryAttempts: 3,
-          retryAfter: '2',
+          retryAfter: 2,
           recovery: { hint: UNAVAILABLE_HINT(2) },
         });
         expect(h.upstream.count('/forces')).toBe(3);

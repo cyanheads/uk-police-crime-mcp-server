@@ -12,6 +12,11 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { inline, printUrl, quote } from '@/mcp-server/tools/format-helpers.js';
 import {
+  publicationIndex,
+  publicationNotice,
+  referenceGaps,
+} from '@/mcp-server/tools/publication.js';
+import {
   ATTRIBUTION,
   forceInput,
   latInput,
@@ -19,7 +24,6 @@ import {
   neighbourhoodIdInput,
 } from '@/mcp-server/tools/shared-schemas.js';
 import { polyParam } from '@/services/police-api/area.js';
-import { forceGaps } from '@/services/police-api/known-gaps.js';
 import { getPoliceApiService } from '@/services/police-api/police-api-service.js';
 
 const SECTIONS = ['priorities', 'team', 'events', 'boundary'] as const;
@@ -233,7 +237,7 @@ const OutputSchema = z.object({
   gaps: z
     .string()
     .optional()
-    .describe("The force's known coverage gaps, each ending with the date the table was verified."),
+    .describe("The force's known coverage gaps with verification dates or archive releases."),
 });
 
 export const findNeighbourhoodTool = tool('ukcrime_find_neighbourhood', {
@@ -245,7 +249,7 @@ export const findNeighbourhoodTool = tool('ukcrime_find_neighbourhood', {
     lat: latInput.describe('Latitude, WGS84 decimal degrees, to look up by point (with lng).'),
     lng: lngInput.describe('Longitude, WGS84 decimal degrees, to look up by point (with lat).'),
     force: forceInput.describe(
-      "Force id such as 'leicestershire', or its name such as 'Leicestershire Police' (ukcrime_list_reference topic 'forces' lists both), to look up by id (with neighbourhood_id); case-insensitive, spaces, underscores and hyphens match each other, '&' matches 'and', and a trailing 'Police', 'Police Service' or 'Constabulary' is optional.",
+      "Force id such as 'leicestershire', or its name such as 'Leicestershire Police' (ukcrime_list_reference topic 'forces' lists both), to look up by id (with neighbourhood_id); case-insensitive, spaces, underscores, hyphens and Unicode dashes (U+2010–U+2015 and U+2212) match each other, '&' matches 'and', and a trailing 'Police', 'Police Service' or 'Constabulary' is optional.",
     ),
     neighbourhood_id: neighbourhoodIdInput.describe(
       "Neighbourhood id from ukcrime_list_reference topic 'neighbourhoods', to look up by id (with force). Exact spelling first; after a miss, a unique case-insensitive catalog match is retried.",
@@ -407,7 +411,11 @@ export const findNeighbourhoodTool = tool('ukcrime_find_neighbourhood', {
         ? service.getBoundary(forceId, neighbourhoodId, ctx, budget)
         : undefined,
     ]);
-    const [detail, settled] = await Promise.all([profile, optional]);
+    const [detail, settled, index] = await Promise.all([
+      profile,
+      optional,
+      publicationIndex(service, ctx, budget),
+    ]);
     ctx.signal.throwIfAborted();
 
     if (detail.kind === 'miss') {
@@ -453,14 +461,17 @@ export const findNeighbourhoodTool = tool('ukcrime_find_neighbourhood', {
     // A found neighbourhood with no boundary is a load failure, not an empty polygon.
     if (boundaryLookup?.kind === 'miss') failedParts.push('boundary');
     const boundary = boundaryLookup?.kind === 'found' ? boundaryLookup.value : undefined;
+    const notices = [publicationNotice(index)];
     if (failedParts.length > 0) {
-      ctx.enrich.notice(
+      notices.push(
         `Could not load ${listParts(failedParts)} from data.police.uk; call ukcrime_find_neighbourhood again to retry.`,
       );
     }
 
+    const notice = notices.filter(Boolean).join(' ');
+    if (notice) ctx.enrich.notice(notice);
     const neighbourhood = detail.value;
-    const gaps = forceGaps(forceId);
+    const gaps = referenceGaps(forceId, index);
     return {
       found: true,
       ...locatedFrom,

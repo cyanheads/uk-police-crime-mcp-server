@@ -83,7 +83,7 @@ describe('ukcrime_list_reference', () => {
       const out = data(result);
       for (const entry of out.forces ?? []) {
         if (GAP_FORCES.includes(entry.id)) {
-          expect(entry.gaps).toBe(forceGaps(entry.id));
+          expect(entry.gaps).toContain(forceGaps(entry.id));
           expect(entry.gaps).toContain(`verified ${KNOWN_GAPS_VERIFIED}`);
         } else {
           expect(entry).not.toHaveProperty('gaps');
@@ -95,8 +95,7 @@ describe('ukcrime_list_reference', () => {
           .filter((id) => [...forcesBody().map((f) => f.id), 'btp'].includes(id))
           .sort(),
       );
-      const btpCrime =
-        'British Transport Police has sent no crime data to data.police.uk since 2025-02';
+      const btpCrime = 'No crime file for 2025-02, 2025-03';
       expect(out.forces?.find((entry) => entry.id === 'btp')?.gaps).toContain(btpCrime);
       expect(text(result)).toContain(btpCrime);
     });
@@ -186,6 +185,8 @@ describe('ukcrime_list_reference', () => {
       expect(out.availability?.months).toHaveLength(36);
       expect(out.availability?.months[0]).toEqual({
         month: '2026-08',
+        crime_missing_forces: ['greater-manchester', 'btp'],
+        outcomes_missing_forces: ['greater-manchester', 'northern-ireland', 'btp'],
         stop_search_forces_published: 2,
         stop_search_not_published: [
           'avon-and-somerset',

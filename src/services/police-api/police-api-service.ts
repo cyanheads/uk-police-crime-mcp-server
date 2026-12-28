@@ -25,7 +25,9 @@ import {
   type Pacer,
   withRetry,
 } from '@cyanheads/mcp-ts-core/utils';
+import { RANGE_MAX_WEIGHT } from './area-limits.js';
 import { LruCache } from './lru-cache.js';
+import { PoliceArchive } from './police-archive.js';
 import {
   RawBoundary,
   RawCategories,
@@ -48,7 +50,6 @@ import {
   normalizeNeighbourhood,
   normalizePriorities,
   toCoordinate,
-  webUrl,
 } from './records.js';
 import {
   type FlightHandle,
@@ -73,8 +74,15 @@ import type {
   Priority,
   TeamMember,
 } from './types.js';
+import { webUrl } from './web-url.js';
+
+/** The shared locate cache key is also the coordinate pair sent to the API. */
+export const locateKey = (lat: number, lng: number) => `${lat.toFixed(6)},${lng.toFixed(6)}`;
 
 const BASE_URL = 'https://data.police.uk/api';
+const API_WINDOW = { requests: 3, perMs: 1000 };
+/** The area, centre and four edges of a cold point consume six API starts. */
+const POINT_WINDOW_MS = (6 * API_WINDOW.perMs) / API_WINDOW.requests;
 
 /** Each tool call's total budget, inside a typical 60 s client timeout. */
 const CALL_BUDGET_MS = 50_000;
@@ -102,13 +110,6 @@ const DAY_MS = 24 * HOUR_MS;
 /** Area-response cache: weight is decoded body bytes × 1.25, a heap estimate for the parsed records. */
 const AREA_CACHE_CAPACITY = 128 * 1024 * 1024;
 const AREA_WEIGHT_PER_BYTE = 1.25;
-
-/**
- * Most area-cache weight one month-range call may hold, and the heaviest entry
- * the area cache takes: a quarter of the cache, so the months of four
- * maximum-size ranges can all stay cached while they page.
- */
-export const RANGE_MAX_WEIGHT = 32 * 1024 * 1024;
 
 const SINGLETON_KEY = 'all';
 
@@ -143,6 +144,12 @@ export interface AreaQuery<T> {
   readonly params: Readonly<Record<string, string>>;
   /** Route under the API base with path segments already encoded, e.g. `/crimes-street/burglary`. */
   readonly path: string;
+  /** A broader route with the same record shape, usable only on a cache hit. */
+  readonly subsetOf?: {
+    readonly path: string;
+    readonly params: Readonly<Record<string, string>>;
+    readonly matches: (record: T) => boolean;
+  };
   /** Replaces the calling tool's declared `area_too_large` recovery hint for this request (the point arm's wording). */
   readonly tooLargeHint?: string;
 }
@@ -231,31 +238,15 @@ export function parseUpstream<S extends z.ZodType>(
 }
 
 /** The `area_too_large` refusal, carrying the query's own recovery hint when it has one. */
-const areaTooLarge = (query: AreaQuery<unknown>, message: string): McpError =>
+const areaTooLarge = (query: Pick<AreaQuery<unknown>, 'tooLargeHint'>, message: string): McpError =>
   validationError(message, {
     reason: 'area_too_large',
     ...(query.tooLargeHint ? { recovery: { hint: query.tooLargeHint } } : {}),
   });
 
-/**
- * `retryAfter` as milliseconds from `now`, read as delta-seconds (a number, or a
- * string of digits) or an HTTP-date; `NaN` when absent or unreadable.
- */
-function retryAfterMs(retryAfter: unknown, now: number): number {
-  if (typeof retryAfter === 'number') return retryAfter * 1000;
-  if (typeof retryAfter !== 'string') return Number.NaN;
-  const value = retryAfter.trim();
-  return /^\d+$/.test(value) ? Number(value) * 1000 : Date.parse(value) - now;
-}
-
-/**
- * The wait a failure asks for, as `call again in N s`: `retryAfter` (either
- * header form) rounded up to whole seconds from `now`. `undefined` when absent,
- * unreadable, or already past.
- */
-export function callAgainAfter(retryAfter: unknown, now: number): string | undefined {
-  const seconds = Math.ceil(retryAfterMs(retryAfter, now) / 1000);
-  return Number.isFinite(seconds) && seconds > 0 ? `call again in ${seconds} s` : undefined;
+/** The framework reports both Retry-After header forms and pacer waits in whole seconds. */
+export function callAgainAfter(seconds: unknown): string | undefined {
+  return typeof seconds === 'number' && seconds > 0 ? `call again in ${seconds} s` : undefined;
 }
 
 const SHED_MESSAGE =
@@ -278,12 +269,7 @@ const SHED_MESSAGE =
  * `retryable: false` (a 501) pass through. A hint left unset is the calling
  * tool's declared recovery.
  */
-function typedFailure(
-  error: unknown,
-  deadlineHint: string | undefined,
-  now: number,
-  sent: boolean,
-): unknown {
+function typedFailure(error: unknown, deadlineHint: string | undefined, sent: boolean): unknown {
   if (!(error instanceof McpError)) return error;
   const data = error.data ?? {};
   if (
@@ -310,7 +296,7 @@ function typedFailure(
       { ...data, reason, retryable: true, ...(hint ? { recovery: { hint } } : {}) },
       error.cause === undefined ? undefined : { cause: error.cause },
     );
-  const wait = callAgainAfter(data.retryAfter, now);
+  const wait = callAgainAfter(data.retryAfter);
   if (error.code === JsonRpcErrorCode.RateLimited && data.reason === 'pacer_shed') {
     const hint = wait && `This server's queue for data.police.uk is busy; ${wait}.`;
     return typed(error.code, SHED_MESSAGE, 'pacer_shed', hint);
@@ -339,21 +325,22 @@ function typedFailure(
 }
 
 /**
- * A category's or outcome's match key: lower-cased, each run of spaces, underscores and hyphens
- * folded to one `-`.
+ * Whole-value key for crime categories, police outcomes and stop filters.
+ * Spaces around a slash belong to the same separator as the slash.
  */
-export const categoryKey = (value: string): string => value.toLowerCase().replace(/[\s_-]+/g, '-');
+export const categoryKey = (value: string): string =>
+  value.toLowerCase().replace(/[\s_/\p{Pd}\u2212]+/gu, '-');
 
 /**
  * A force id or display name folded the way the `force` inputs read it:
- * lower-cased, `&` read as `and`, each run of whitespace, `_` and `-` folded to
+ * lower-cased, `&` read as `and`, each run of whitespace, underscores and dashes folded to
  * one `-`. `Devon & Cornwall Police` becomes `devon-and-cornwall-police`.
  */
 export const foldForce = (value: string): string =>
   value
     .toLowerCase()
     .replace(/&/g, ' and ')
-    .replace(/[\s_-]+/g, '-');
+    .replace(/[\s_\u2010-\u2015\u2212-]+/g, '-');
 
 /** The suffix a force's display name may carry and its id does not. */
 const FORCE_SUFFIX = /-(police-service|police|constabulary)$/;
@@ -447,12 +434,16 @@ async function areaCacheKey(
  * apart, all answer, so the window binds starts and not concurrency.
  */
 export class PoliceApiService {
+  /** The police bulk archive has a separate host and cache, sharing each call’s deadline. */
+  readonly archive: PoliceArchive;
   private readonly fetchFn: PoliceApiServiceOptions['fetch'];
   private readonly now: () => number;
   private readonly pacer: Pacer;
   /** Admits area requests to {@link pacer} at most {@link AREA_SLOTS} at a time. */
   private readonly areaGate: Pacer;
   private lastRecheckAt = Number.NEGATIVE_INFINITY;
+  private activeCircle: string | undefined;
+  private lastOverlapAt = Number.NEGATIVE_INFINITY;
   /** The latest month of the last availability read; when it moves, the area cache is cleared. */
   private releaseSeen: string | undefined;
   /** Bumped whenever a release change clears `areaCache` so pre-generation flights never write stale entries. */
@@ -483,12 +474,13 @@ export class PoliceApiService {
   private readonly flightGroups: readonly { dispose(): void }[];
 
   constructor(options: PoliceApiServiceOptions) {
+    this.archive = new PoliceArchive(options);
     this.fetchFn = options.fetch;
     this.now = options.now;
     const now = options.now;
     this.pacer = createPacer({
       name: 'data-police-uk',
-      limits: [{ requests: 3, perMs: 1000 }],
+      limits: [API_WINDOW],
       maxConcurrent: 4,
       maxQueueDepth: 200,
       cooldown: { baseMs: 1000, maxMs: 15_000 },
@@ -590,6 +582,7 @@ export class PoliceApiService {
   /** Aborts in-flight shared reads, clears waiter timers, and releases both pacers. Wired to `createApp({ teardown })`. */
   dispose(): void {
     for (const group of this.flightGroups) group.dispose();
+    this.archive.dispose();
     this.areaGate.dispose();
     this.pacer.dispose();
   }
@@ -849,6 +842,38 @@ export class PoliceApiService {
   }
 
   /**
+   * Admit the first cold circle. Once distinct circles overlap, reserve starts
+   * for centres and area reads until one full circle's worth of capacity passes
+   * without another cold arrival. Hits and shared flights do not extend a burst.
+   */
+  async sampleCircle<T>(
+    centre: MapPoint,
+    edges: readonly MapPoint[],
+    sample: (admit: boolean) => Promise<T>,
+  ): Promise<T> {
+    const key = locateKey(centre.latitude, centre.longitude);
+    if (this.activeCircle === key || edges.every((point) => this.canReuseLocate(point)))
+      return sample(true);
+    const now = this.now();
+    if (this.activeCircle !== undefined || now - this.lastOverlapAt < POINT_WINDOW_MS) {
+      this.lastOverlapAt = now;
+      return sample(false);
+    }
+    this.activeCircle = key;
+    try {
+      return await sample(true);
+    } finally {
+      this.activeCircle = undefined;
+    }
+  }
+
+  /** Cold edges may be skipped without giving up a cached hit or joining a shared flight. */
+  canReuseLocate(point: MapPoint): boolean {
+    const key = locateKey(point.latitude, point.longitude);
+    return this.locateCache.get(key) !== undefined || this.locateFlights.has(key);
+  }
+
+  /**
    * `/locate-neighbourhood?q=lat,lng` — the force and neighbourhood covering a
    * point. 404 (outside coverage) → miss. Keyed and sent at 6 dp; cached 24 h in
    * an LRU capped at 10,000 points.
@@ -859,7 +884,7 @@ export class PoliceApiService {
     ctx: Context,
     budget: CallBudget,
   ): Promise<Lookup<LocatedNeighbourhood>> {
-    const q = `${lat.toFixed(6)},${lng.toFixed(6)}`;
+    const q = locateKey(lat, lng);
     const cached = this.locateCache.get(q);
     if (cached) return Promise.resolve(cached);
     return this.locateFlights.run(q, { ctx, budget, signal: ctx.signal }, async (flight) => {
@@ -1060,6 +1085,17 @@ export class PoliceApiService {
     // The key covers method, route and params, and each route has one normalizer, so a hit holds T[].
     const cached = this.areaCache.get(key) as AreaRecords<T> | undefined;
     if (cached) return { kind: 'found', value: cached.records, weight: cached.weight };
+    const { subsetOf } = query;
+    if (subsetOf) {
+      const fullKey = await areaCacheKey(method, subsetOf.path, subsetOf.params);
+      const full = this.areaCache.get(fullKey) as AreaRecords<T> | undefined;
+      if (full) {
+        // Charge the range only for retained rows. Do not give the subset its own lifetime.
+        const value = full.records.filter(subsetOf.matches);
+        const weight = value.length === 0 ? 0 : (full.weight * value.length) / full.records.length;
+        return { kind: 'found', value, weight };
+      }
+    }
     const generation = this.areaGeneration;
     const flightResult = await this.areaFlights.run(
       key,
@@ -1180,7 +1216,7 @@ export class PoliceApiService {
 
   /** Resolves a 503 on an area route into `area_too_large` or `upstream_unavailable` by probing health. */
   private async refuseOverloaded(
-    query: AreaQuery<unknown>,
+    query: Pick<AreaQuery<unknown>, 'path' | 'params' | 'tooLargeHint'>,
     ctx: Context,
     budget: CallBudget,
   ): Promise<never> {
@@ -1259,9 +1295,8 @@ export class PoliceApiService {
     const isTransient = (error: unknown): boolean => {
       if (!defaultIsTransient(error)) return false;
       if (!(error instanceof McpError)) return true;
-      const now = this.now();
-      // NaN (no readable Retry-After) compares false, so the error stays transient.
-      return !(now + retryAfterMs(error.data?.retryAfter, now) > latestRetryAt);
+      const seconds = error.data?.retryAfter;
+      return typeof seconds !== 'number' || this.now() + seconds * 1000 <= latestRetryAt;
     };
     try {
       return await withRetry(
@@ -1289,7 +1324,7 @@ export class PoliceApiService {
       );
     } catch (error) {
       if (ctx.signal.aborted) throw error;
-      throw typedFailure(error, undefined, this.now(), sent);
+      throw typedFailure(error, undefined, sent);
     }
   }
 
@@ -1313,10 +1348,10 @@ export class PoliceApiService {
     const isTransient = (error: unknown): boolean => {
       if (!defaultIsTransient(error)) return false;
       if (!(error instanceof McpError)) return true;
-      const now = this.now();
-      const waitMs = retryAfterMs(error.data?.retryAfter, now);
-      if (!Number.isFinite(waitMs)) return true;
-      return flight.shouldRetryAfter(waitMs, error, now);
+      const seconds = error.data?.retryAfter;
+      return (
+        typeof seconds !== 'number' || flight.shouldRetryAfter(seconds * 1000, error, this.now())
+      );
     };
     return withRetry(
       ({ signal, remainingMs: attemptBudgetMs }) => {

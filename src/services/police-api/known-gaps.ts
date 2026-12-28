@@ -1,28 +1,23 @@
 /**
  * @fileoverview Static per-force coverage facts the API cannot express, read
- * from data.police.uk's changelog (its Known Issues section and its monthly
- * release notes), its About page and its API documentation, and the
+ * from data.police.uk's changelog (Known Issues), its About page and its API documentation, and the
  * coverage-notes helper — the only path by which a fact reaches a caller, always
  * with the table's verified date attached. A fact can start at a month
  * (`fromMonth`, for a force that stopped sending a kind of data), and then
  * applies only to searches reaching that month or later. Stop-and-search
  * publication is never recorded here: it is read live from `/crimes-street-dates`.
  *
- * Refresh on every maintenance release: re-read the source pages — the
- * changelog's Known Issues and every monthly release note since the last
- * refresh (their "Crime data not provided" lines), the About page's Q&A and the
- * outcomes API docs — then confirm each entry with a live area query in its
- * force: a month the entry covers and, for a dated entry, the month before its
- * `fromMonth`. The release notes miss refreshes, so a month they list as not
- * provided may since have been published. A force missing a single month gets no
- * entry (the zero-hit notices carry that caveat); one that has sent nothing for
- * every month since some month gets a dated entry. Edit the entries to match and
- * move {@link KNOWN_GAPS_VERIFIED} in the same commit.
+ * Refresh on maintenance releases against the cited source pages and live
+ * area queries. Monthly archive files, including backfills, determine missing
+ * crime and outcome months. Keep lasting limitations here for archive outages.
+ * Advance {@link KNOWN_GAPS_VERIFIED} only after rechecking the whole table.
  * @module services/police-api/known-gaps
  */
 
+import type { ArchiveIndex } from './police-archive.js';
+
 /** Date (YYYY-MM-DD) the whole table was last checked against its sources. */
-export const KNOWN_GAPS_VERIFIED = '2026-11-25';
+export const KNOWN_GAPS_VERIFIED = '2026-12-27';
 
 /** Past this age, startup logs a warning that the table needs a refresh. */
 export const KNOWN_GAPS_MAX_AGE_DAYS = 180;
@@ -46,7 +41,7 @@ export interface KnownGap {
 }
 
 const CHANGELOG_KNOWN_ISSUES = 'https://data.police.uk/changelog/#known-issues';
-const CHANGELOG_RELEASE_NOTES = 'https://data.police.uk/changelog/';
+
 const ABOUT_KNOWN_ISSUES = 'https://data.police.uk/about/#qa';
 const OUTCOMES_API_DOCS = 'https://data.police.uk/docs/method/outcomes-at-location/';
 
@@ -55,7 +50,8 @@ export const KNOWN_GAPS: readonly KnownGap[] = [
   {
     force: 'greater-manchester',
     aspect: 'crime',
-    text: 'Greater Manchester Police publishes no crime data to data.police.uk, so crime counts there do not measure crime',
+    fromMonth: '2019-07',
+    text: 'Greater Manchester Police publishes no crime data to data.police.uk (since 2019-07), so crime counts there do not measure crime',
     source: CHANGELOG_KNOWN_ISSUES,
     nothingPublished: true,
   },
@@ -64,22 +60,6 @@ export const KNOWN_GAPS: readonly KnownGap[] = [
     aspect: 'outcomes',
     text: 'Greater Manchester Police publishes no outcome data to data.police.uk, so outcome counts there do not measure police outcomes',
     source: CHANGELOG_KNOWN_ISSUES,
-    nothingPublished: true,
-  },
-  {
-    force: 'gloucestershire',
-    aspect: 'crime',
-    fromMonth: '2026-02',
-    text: 'Gloucestershire Constabulary has sent no crime data to data.police.uk since 2026-02, so its crime counts from that month on do not measure crime',
-    source: CHANGELOG_RELEASE_NOTES,
-    nothingPublished: true,
-  },
-  {
-    force: 'gloucestershire',
-    aspect: 'outcomes',
-    fromMonth: '2026-02',
-    text: 'Gloucestershire Constabulary has sent no outcome data to data.police.uk since 2026-02, so its outcome counts from that month on do not measure police outcomes',
-    source: CHANGELOG_RELEASE_NOTES,
     nothingPublished: true,
   },
   {
@@ -104,22 +84,16 @@ export const KNOWN_GAPS: readonly KnownGap[] = [
   {
     force: 'avon-and-somerset',
     aspect: 'locations',
+    fromMonth: '2015-10',
     // No figure: Known Issues states about 2,000 a month, while `/crimes-no-location` measured 705 (2026-08) and 662 (2026-09); `force_unplaced` gives any month's count.
-    text: 'Avon and Somerset Constabulary sends some crimes each month without coordinates, so area searches there undercount its crimes and their outcomes',
+    text: 'Avon and Somerset Constabulary sends some crimes each month without coordinates (since 2015-10), so area searches there undercount its crimes and their outcomes',
     source: CHANGELOG_KNOWN_ISSUES,
   },
   {
     force: 'btp',
-    aspect: 'crime',
-    fromMonth: '2025-02',
-    text: 'British Transport Police has sent no crime data to data.police.uk since 2025-02, so its crime counts from that month on do not measure crime',
-    source: CHANGELOG_RELEASE_NOTES,
-    nothingPublished: true,
-  },
-  {
-    force: 'btp',
     aspect: 'asb',
-    text: 'British Transport Police supplies no anti-social behaviour data',
+    fromMonth: '2016-04',
+    text: 'British Transport Police supplies no anti-social behaviour data since 2016-04',
     source: CHANGELOG_KNOWN_ISSUES,
     nothingPublished: true,
   },
@@ -152,7 +126,11 @@ export function coverageNotes(
     if (gap.force !== force || !aspects.includes(gap.aspect)) return false;
     const from = gap.fromMonth;
     return from === undefined || months.some((month) => month >= from);
-  }).map(render);
+  }).map((gap) => {
+    if (!gap.nothingPublished || gap.aspect === 'asb') return render(gap);
+    const affected = months.filter((month) => !gap.fromMonth || month >= gap.fromMonth);
+    return `${gap.text} (searched months: ${affected.join(', ')}) ${ATTRIBUTION}.`;
+  });
 }
 
 /**
@@ -182,8 +160,15 @@ export function publishesNothing(
 }
 
 /** Every table fact for a force, whatever the month, as one string (the `gaps` field), or `undefined` when none. */
-export function forceGaps(force: string): string | undefined {
-  const notes = KNOWN_GAPS.filter((gap) => gap.force === force).map(render);
+export function forceGaps(force: string, index?: ArchiveIndex): string | undefined {
+  const notes = KNOWN_GAPS.filter((gap) => {
+    if (gap.force !== force) return false;
+    // A backfill overrides even a long-standing absence.
+    if (!index || !gap.nothingPublished || (gap.aspect !== 'crime' && gap.aspect !== 'outcomes'))
+      return true;
+    const files = (gap.aspect === 'crime' ? index.street : index.outcomes).get(force);
+    return !files || ![...files.keys()].some((month) => !gap.fromMonth || month >= gap.fromMonth);
+  }).map(render);
   return notes.length > 0 ? notes.join(' ') : undefined;
 }
 

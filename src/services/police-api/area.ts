@@ -234,30 +234,40 @@ function placeRequest(
   }
 }
 
+function crimeRequest(target: AreaTarget, category: string, month: string): PlaceRequest {
+  return target.kind === 'force'
+    ? { path: '/crimes-no-location', params: { category, force: target.force, date: month } }
+    : placeRequest(
+        target,
+        {
+          area: `/crimes-street/${encodeURIComponent(category)}`,
+          location: '/crimes-at-location',
+        },
+        month,
+        true,
+      );
+}
+
 /**
- * Street-level crimes for one month: `/crimes-street/{category}` at a point or
- * polygon, `/crimes-at-location` (no category route — the caller filters), or a
- * force's unplaced crimes from `/crimes-no-location`.
+ * Crime category routes can reuse a complete cached month. The location
+ * route already returns every category, so its caller filters locally.
  */
 export function crimesQuery(
   target: AreaTarget,
   category: string,
   month: string,
 ): AreaQuery<CrimeRecord> {
-  const request: PlaceRequest =
-    target.kind === 'force'
-      ? { path: '/crimes-no-location', params: { category, force: target.force, date: month } }
-      : placeRequest(
-          target,
-          {
-            area: `/crimes-street/${encodeURIComponent(category)}`,
-            location: '/crimes-at-location',
-          },
-          month,
-          true,
-        );
+  const request = crimeRequest(target, category, month);
   return {
     ...request,
+    ...(target.kind !== 'location' && category !== 'all-crime'
+      ? {
+          subsetOf: {
+            ...crimeRequest(target, 'all-crime', month),
+            matches: (crime: CrimeRecord) => crime.category === category,
+          },
+        }
+      : {}),
     normalize: (json) => normalizeCrimes(parseUpstream(RawCrimes, json, request.path)),
   };
 }

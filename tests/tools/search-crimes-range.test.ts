@@ -10,7 +10,7 @@
 
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { z } from 'zod';
 import { samplePoints } from '@/mcp-server/tools/area-search.js';
 import { searchCrimesTool } from '@/mcp-server/tools/definitions/search-crimes.tool.js';
@@ -50,7 +50,9 @@ const call = (input: Input, signal?: AbortSignal) =>
 
 const data = (result: Result) => {
   expect(result.isError, JSON.stringify(result.structuredContent)).toBeFalsy();
-  return result.structuredContent as unknown as Output;
+  const out = result.structuredContent as unknown as Output;
+  if (!out.crimes.every((crime) => 'id' in crime)) throw new Error('API crime missing its id');
+  return { ...out, crimes: out.crimes };
 };
 
 const text = (result: Result) =>
@@ -86,6 +88,14 @@ const crimesIn = (month: string, n: number, location = wireLocation()) =>
 
 describe('ukcrime_search_crimes over a month range', () => {
   const h = useToolHarness();
+  /** Isolate the area-slot allowance from the point samples sharing the API pacer. */
+  const primeCircles = async (latitudes: number[]) => {
+    h.upstream.route('GET', '/crimes-street/burglary', emptyArrayOk);
+    for (const lat of latitudes)
+      data(await call({ ...POINT, lat, month: '2026-01', category: 'burglary' }));
+    // Start the measured requests in a fresh three-start pacer window.
+    await vi.advanceTimersByTimeAsync(1000);
+  };
 
   it('retains capped and past-end range pages while disclosing failed coverage on both surfaces', async () => {
     h.upstream.route(
@@ -102,7 +112,7 @@ describe('ukcrime_search_crimes over a month range', () => {
         ...POINT,
         month_from: '2026-06',
         month: '2026-07',
-        limit: 10_000,
+        limit: 200,
         offset,
       });
       const out = data(result);
@@ -129,7 +139,7 @@ describe('ukcrime_search_crimes over a month range', () => {
       expect(error.code).toBe(JsonRpcErrorCode.ValidationError);
       expect(error.data.reason).toBe('month_out_of_range');
       expect(error.message).toBe(
-        'month_from 2023-08 is before 2023-09, the earliest month data.police.uk still serves.',
+        "month_from 2023-08 is before 2023-09, the earliest month the API serves. For force-wide crime history from 2010-12, use ukcrime_search_crimes with area 'force'.",
       );
       expect(h.upstream.count(STREET)).toBe(0);
       expect(h.upstream.count('/locate-neighbourhood')).toBe(0);
@@ -248,6 +258,8 @@ describe('ukcrime_search_crimes over a month range', () => {
         'category',
         'crimes',
         'data_note',
+        'force_published',
+        'locations_total',
         'month',
         'month_from',
         'shown',
@@ -311,9 +323,9 @@ describe('ukcrime_search_crimes over a month range', () => {
       const result = await call({ ...RANGE, outcome: 'Offender given a caution', limit: 2 });
       const out = data(result);
       expect(out.by_month).toEqual([
-        { month: '2026-06', total: 1 },
-        { month: '2026-07', total: 0 },
-        { month: '2026-08', total: 2 },
+        { month: '2026-06', total: 1, force_published: true },
+        { month: '2026-07', total: 0, force_published: true },
+        { month: '2026-08', total: 2, force_published: true },
       ]);
       expect([out.total, out.unfiltered_total]).toEqual([3, 6]);
       expect(out.by_month?.reduce((sum, row) => sum + row.total, 0)).toBe(out.total);
@@ -425,7 +437,7 @@ describe('ukcrime_search_crimes over a month range', () => {
         Object.entries(COUNTS).map(([month, n]) => [month, jsonOk(crimesIn(month, n))]),
       );
 
-    it('12 months: one request a month (at most two in flight) and one locate; totals, breakdowns and rows over the range, oldest month first', async () => {
+    it('12 months: one request a month (at most two in flight) and five point samples; totals, breakdowns and rows over the range, oldest month first', async () => {
       const tracked = trackInFlight(1000, perMonth(yearOf()));
       h.upstream.route('GET', STREET, tracked.respond);
       locates();
@@ -434,11 +446,12 @@ describe('ukcrime_search_crimes over a month range', () => {
       expect(out.month_from).toBe('2025-09');
       expect(out.month).toBe('2026-08');
       expect(out.by_month).toEqual(
-        Object.entries(COUNTS).map(([month, total]) => ({ month, total })),
+        Object.entries(COUNTS).map(([month, total]) => ({ month, total, force_published: true })),
       );
       expect(out.total).toBe(16);
       expect(out.by_month?.reduce((sum, row) => sum + row.total, 0)).toBe(out.total);
       expect(out.by_category).toEqual([{ value: 'burglary', count: 16 }]);
+      expect(out.locations_total).toBe(1);
       expect(out.top_locations).toEqual([
         expect.objectContaining({ location_id: '1000001', count: 16 }),
       ]);
@@ -452,13 +465,13 @@ describe('ukcrime_search_crimes over a month range', () => {
       ]);
       expect(out.area).toMatchObject({ located_force: 'leicestershire' });
       expect([...asked()].sort()).toEqual(Object.keys(COUNTS));
-      expect(h.upstream.count('/locate-neighbourhood')).toBe(1);
+      expect(h.upstream.count('/locate-neighbourhood')).toBe(5);
       expect(tracked.peak()).toBe(2);
 
       const markdown = text(result);
       expect(markdown).toContain('## Street-level crimes — 2025-09–2026-08\n');
       expect(markdown).toContain(
-        '### By month\n\n| Month | Crimes |\n|:--|--:|\n| 2025-09 | 2 |\n',
+        '### By month\n\n| Month | Crimes | Every force found for the area published |\n|:--|--:|:--|\n| 2025-09 | 2 | yes |\n',
       );
       expect(markdown).toContain('| 2025-10 | 0 |');
       expect(markdown).toContain('| 2026-08 | 2 |');
@@ -481,7 +494,7 @@ describe('ukcrime_search_crimes over a month range', () => {
       const result = await call({ ...POINT, month_from: '2026-07', month: '2026-07' });
       const out = data(result);
       expect(out.month_from).toBe('2026-07');
-      expect(out.by_month).toEqual([{ month: '2026-07', total: 1 }]);
+      expect(out.by_month).toEqual([{ month: '2026-07', total: 1, force_published: true }]);
       expect(text(result)).toContain('## Street-level crimes — 2026-07\n');
       expect(asked()).toEqual(['2026-07']);
     });
@@ -492,8 +505,8 @@ describe('ukcrime_search_crimes over a month range', () => {
       const out = data(await call({ ...POINT, month_from: '2026-06', month: '2026-07' }));
       expect(out.total).toBe(0);
       expect(out.by_month).toEqual([
-        { month: '2026-06', total: 0 },
-        { month: '2026-07', total: 0 },
+        { month: '2026-06', total: 0, force_published: true },
+        { month: '2026-07', total: 0, force_published: true },
       ]);
       expect(out.notice).toContain('Nothing recorded here in 2026-06–2026-07.');
     });
@@ -511,10 +524,10 @@ describe('ukcrime_search_crimes over a month range', () => {
       const result = await call({ ...POINT, month_from: '2026-05', month: '2026-08' });
       const out = data(result);
       expect(out.by_month).toEqual([
-        { month: '2026-05', total: 2 },
-        { month: '2026-06', total: 0 },
-        { month: '2026-07', total: 0 },
-        { month: '2026-08', total: 1 },
+        { month: '2026-05', total: 2, force_published: true },
+        { month: '2026-06', total: 0, force_published: true },
+        { month: '2026-07', total: 0, force_published: true },
+        { month: '2026-08', total: 1, force_published: true },
       ]);
       expect(out.notice).toBe(
         'Nothing recorded here in 2026-06, 2026-07. A force can miss a month the API still lists as published (https://data.police.uk/changelog/), so a month at zero may be missing data rather than no crime.',
@@ -589,7 +602,7 @@ describe('ukcrime_search_crimes over a month range', () => {
       );
 
       expect(asked()).toHaveLength(2);
-      expect(h.upstream.count('/locate-neighbourhood')).toBe(1);
+      expect(h.upstream.count('/locate-neighbourhood')).toBe(5);
     });
 
     it('orders months and rows oldest first when a later month lands first', async () => {
@@ -604,21 +617,23 @@ describe('ukcrime_search_crimes over a month range', () => {
         }),
       );
       locates();
+      await primeCircles([POINT.lat]);
       const result = await call({ ...POINT, month_from: '2026-06', month: '2026-08' });
       const out = data(result);
-      // The window's first three starts go to the call's reference reads and its locate, so the months go out a window later.
       const sent = h.upstream.callsTo(STREET);
       const first = Math.min(...sent.map((request) => request.at));
       expect(
         Object.fromEntries(sent.map((request) => [request.query.get('date'), request.at - first])),
       ).toEqual({ '2026-06': 0, '2026-07': 0, '2026-08': 1000 });
       expect(out.by_month).toEqual([
-        { month: '2026-06', total: 1 },
-        { month: '2026-07', total: 1 },
-        { month: '2026-08', total: 1 },
+        { month: '2026-06', total: 1, force_published: true },
+        { month: '2026-07', total: 1, force_published: true },
+        { month: '2026-08', total: 1, force_published: true },
       ]);
       expect(out.crimes.map((crime) => crime.month)).toEqual(['2026-06', '2026-07', '2026-08']);
-      expect(text(result)).toContain('| 2026-06 | 1 |\n| 2026-07 | 1 |\n| 2026-08 | 1 |');
+      expect(text(result)).toContain(
+        '| 2026-06 | 1 | yes |\n| 2026-07 | 1 | yes |\n| 2026-08 | 1 | yes |',
+      );
     });
   });
 
@@ -637,9 +652,9 @@ describe('ukcrime_search_crimes over a month range', () => {
         await call({ area: 'polygon', polygon: RING, month_from: '2026-06', month: '2026-08' }),
       );
       expect(out.by_month).toEqual([
-        { month: '2026-06', total: 0 },
-        { month: '2026-07', total: 0 },
-        { month: '2026-08', total: 2 },
+        { month: '2026-06', total: 0, force_published: true },
+        { month: '2026-07', total: 0, force_published: true },
+        { month: '2026-08', total: 2, force_published: true },
       ]);
       expect([...asked()].sort()).toEqual(['2026-06', '2026-07', '2026-08']);
       expect(h.upstream.count('/locate-neighbourhood')).toBe(
@@ -755,9 +770,9 @@ describe('ukcrime_search_crimes over a month range', () => {
         }),
       );
       expect(out.by_month).toEqual([
-        { month: '2026-06', total: 0 },
-        { month: '2026-07', total: 1 },
-        { month: '2026-08', total: 1 },
+        { month: '2026-06', total: 0, force_published: true },
+        { month: '2026-07', total: 1, force_published: true },
+        { month: '2026-08', total: 1, force_published: true },
       ]);
       expect(out.total).toBe(2);
       expect(h.upstream.callsTo('/locate-neighbourhood').map((c) => c.query.get('q'))).toEqual([
@@ -808,8 +823,8 @@ describe('ukcrime_search_crimes over a month range', () => {
         await call({ area: 'force_unplaced', force: 'leicestershire', month_from: '2026-07' }),
       );
       expect(out.by_month).toEqual([
-        { month: '2026-07', total: 0 },
-        { month: '2026-08', total: 1 },
+        { month: '2026-07', total: 0, force_published: true },
+        { month: '2026-08', total: 1, force_published: true },
       ]);
       expect(out.top_locations).toBeUndefined();
       expect([...asked('/crimes-no-location')].sort()).toEqual(['2026-07', '2026-08']);
@@ -952,6 +967,7 @@ describe('ukcrime_search_crimes over a month range', () => {
     it('sends no month that waited behind another range until less than one full attempt was left: both fail range_incomplete, never a timeout', async () => {
       h.upstream.route('GET', STREET, delayed(17_000, emptyArrayOk));
       locates();
+      await primeCircles([52.61, 52.62]);
       const start = Date.now();
       const results = await settle(
         Promise.all(
@@ -976,8 +992,8 @@ describe('ukcrime_search_crimes over a month range', () => {
         `This call ran short of time after fetching ${fetched} of the 12 months of 2025-09–2026-08; ${first} is the earliest month it did not fetch. The months fetched stay cached for 15 minutes, so a repeat call fetches only the rest.`;
       /**
        * Three area slots, 17 s a month, a 50 s budget. The window starts three
-       * requests a second, shared with each call's first reference reads and its
-       * locate, so three months go out within the first 2 s and the fourth waits.
+       * requests a second. With samples cached, three months go out within
+       * the first 2 s and the fourth waits.
        * As each slot frees, 17 s after its month went out, a waiting month takes
        * it at once with over 30 s left: the fourth, then two of the three months
        * the landed ones start. The third would reach a slot past 34 s, short of
@@ -1030,6 +1046,9 @@ describe('ukcrime_search_crimes over a month range', () => {
         }),
       );
       locates();
+      // Cold edge samples may separate the first two starts by a pacer window,
+      // making the heavy answer tie with the light one and testing projection instead.
+      await primeCircles([POINT.lat]);
       const result = await call({ ...POINT, month_from: '2026-03', month: '2026-05' });
       const error = errorOf(result);
       expect(error.code).toBe(JsonRpcErrorCode.ValidationError);
@@ -1093,7 +1112,7 @@ describe('ukcrime_search_crimes over a month range', () => {
       h.upstream.route('POST', STREET, emptyArrayOk);
       expect(
         data(await call({ ...hood('NX01'), month_from: '2026-07', month: '2026-07' })).by_month,
-      ).toEqual([{ month: '2026-07', total: 0 }]);
+      ).toEqual([{ month: '2026-07', total: 0, force_published: true }]);
     });
   });
 
@@ -1101,6 +1120,7 @@ describe('ukcrime_search_crimes over a month range', () => {
     it('leaves an area slot free: a single-month call issued while a 12-month range runs is sent within one window of its issue, not queued behind the range', async () => {
       h.upstream.route('GET', STREET, delayed(3000, emptyArrayOk));
       locates();
+      await primeCircles([52.61, 52.7]);
       const start = Date.now();
       const [range, single] = await settle(
         Promise.all([
@@ -1135,7 +1155,7 @@ describe('ukcrime_search_crimes over a month range', () => {
       expect(rangeSent).toHaveLength(12);
       /**
        * Issued at 1 s, it waits at most one window: the window's starts then go to
-       * the range's two months and its own locate. Queued behind the range's area
+       * the range's two months and the single area call. Queued behind the range's area
        * slots, it would wait for a month to land, 3 s after the first went out.
        */
       expect(singleAt).toBeLessThanOrEqual(2000);

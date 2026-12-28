@@ -593,6 +593,7 @@ describe('ukcrime_find_neighbourhood', () => {
           .filter((path) => path !== '/forces')
           .sort(),
       ).toEqual([
+        '/crimes-street-dates',
         '/forces/leicestershire',
         '/leicestershire/NX01',
         '/leicestershire/NX01/boundary',
@@ -949,15 +950,23 @@ describe('ukcrime_find_neighbourhood', () => {
       ['an upstream that never answers', hang],
       ['a body of the wrong shape', jsonOk({ nope: true })],
       ['a person without a rank', jsonOk([{ name: 'Example Officer' }])],
-    ])('degrades the team section on %s rather than failing the call', async (_name, responder) => {
-      routes();
-      h.upstream.route('GET', `${P}/people`, responder);
-      const out = data(await call({ ...BY_ID }));
-      expect(out.found).toBe(true);
-      expect(out).not.toHaveProperty('team');
-      expect(out.notice).toBe(COULD_NOT('team'));
-      expect(out.priorities).toBeDefined();
-    });
+    ])(
+      'degrades the team section on %s rather than failing the call',
+      async (failure, responder) => {
+        routes();
+        h.upstream.route('GET', `${P}/people`, responder);
+        const out = data(await call({ ...BY_ID }));
+        expect(out.found).toBe(true);
+        expect(out).not.toHaveProperty('team');
+        // A 429 pauses the shared API pacer, including the supplemental dates lookup.
+        const coverage =
+          failure === 'a 429'
+            ? 'Crime and outcome publication could not be checked against the archive. Try again later. '
+            : '';
+        expect(out.notice).toBe(`${coverage}${COULD_NOT('team')}`);
+        expect(out.priorities).toBeDefined();
+      },
+    );
 
     it('does not mention a section that was not requested, whatever its route does', async () => {
       routes();
@@ -1197,7 +1206,7 @@ describe('ukcrime_find_neighbourhood', () => {
         const result = await call({ force, neighbourhood_id: 'NX01' });
         const out = data(result);
         expect(out.gaps).toBe(forceGaps(force));
-        expect(out.gaps).toContain('verified 2026-11-25');
+        expect(out.gaps).toContain('verified 2026-12-27');
         expect(text(result)).toContain('**Known coverage gaps:**');
       },
     );
@@ -1209,7 +1218,7 @@ describe('ukcrime_find_neighbourhood', () => {
       expect(text(result)).not.toContain('Known coverage gaps');
     });
 
-    it('shows a fact that starts at a month with that month, on both surfaces', async () => {
+    it('does not report a backfilled publication gap on either surface', async () => {
       neighbourhoodRoutes(h.upstream, { force: 'gloucestershire', id: 'NX01' });
       h.upstream.route(
         'GET',
@@ -1218,14 +1227,8 @@ describe('ukcrime_find_neighbourhood', () => {
       );
       const result = await call({ force: 'gloucestershire', neighbourhood_id: 'NX01' });
       const out = data(result);
-      expect(out.gaps).toBe(forceGaps('gloucestershire'));
-      expect(out.gaps).toContain(
-        'Gloucestershire Constabulary has sent no crime data to data.police.uk since 2026-02',
-      );
-      expect(out.gaps).toContain(
-        'Gloucestershire Constabulary has sent no outcome data to data.police.uk since 2026-02',
-      );
-      expect(text(result)).toContain('since 2026-02');
+      expect(out.gaps).toBeUndefined();
+      expect(text(result)).not.toContain('since 2026-02');
     });
   });
 

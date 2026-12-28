@@ -53,6 +53,8 @@ function spellings(force: Force): string[] {
       force.id.replaceAll('-', ' '),
       force.id.replaceAll('-', '_'),
       force.id.replaceAll('-', '--'),
+      force.id.replaceAll('-', '–'),
+      force.name.replaceAll(' ', '−_—'),
       force.id.replaceAll('-', ' - '),
       force.name.replaceAll(' ', '_'),
       force.name.replaceAll(' and ', ' & '),
@@ -162,11 +164,11 @@ describe('force matching over the full force list', () => {
         }
       }
       expect(tally.changed).toBe(0);
-      // 568 spellings, 270 refused forms and 8 unmatched inputs; without btp, its 12 spellings resolve to nothing.
+      // 627 spellings, 270 refused forms and 8 unmatched inputs; without btp, its 13 spellings resolve to nothing.
       expect(tally).toEqual(
         allowBtp
-          ? { inputs: 846, resolvedBefore: 160, resolvedNow: 568, changed: 0, gained: 408 }
-          : { inputs: 846, resolvedBefore: 158, resolvedNow: 556, changed: 0, gained: 398 },
+          ? { inputs: 905, resolvedBefore: 160, resolvedNow: 627, changed: 0, gained: 467 }
+          : { inputs: 905, resolvedBefore: 158, resolvedNow: 614, changed: 0, gained: 456 },
       );
     },
   );

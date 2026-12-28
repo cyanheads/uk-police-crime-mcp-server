@@ -116,29 +116,39 @@ describe('ukcrime_search_stops', () => {
   const forceRoute = (body: unknown = stopsBody()) =>
     h.upstream.route('GET', '/stops-force', jsonOk(body));
 
-  it.each([200, 201, 10000])(
-    'applies requested stop limit %d as cap 200 through cached page re-slices',
+  it.each([900, 901, 10000])(
+    'applies requested stop limit %d as cap 900 through cached page re-slices',
     async (limit) => {
-      const records = manyStops(450).map((stop, index) => ({
+      const records = manyStops(1850).map((stop, index) => ({
         ...stop,
         datetime: `2026-08-01T00:${String(Math.floor(index / 60)).padStart(2, '0')}:${String(index % 60).padStart(2, '0')}+00:00`,
       }));
       forceRoute(records);
       const seen: string[] = [];
-      for (const offset of [0, 200, 400, 600]) {
-        const result = await call({ ...FORCE, month: '2026-08', limit, offset });
+      for (const offset of [0, 900, 1800, 2700]) {
+        const result = await call({
+          ...FORCE,
+          month: '2026-08',
+          limit,
+          offset,
+          locations_limit: 1,
+        });
         const out = data(result);
-        expect(out.cap).toBe(200);
-        expect(out.total).toBe(450);
+        expect(out.cap).toBe(900);
+        expect(out.total).toBe(1850);
+        expect(out.locations_total).toBe(36);
+        expect(out.top_locations).toMatchObject([{ location_id: '1000001', count: 47 }]);
+        expect(text(result)).toContain('1 of 36');
+        expect(text(result)).toContain('**Page limit:** 900');
         expect(out.stops).toHaveLength(
-          offset === 0 || offset === 200 ? 200 : offset === 400 ? 50 : 0,
+          offset === 0 || offset === 900 ? 900 : offset === 1800 ? 50 : 0,
         );
-        expect(out.next_offset).toBe(offset < 400 ? offset + 200 : undefined);
-        expect(out.truncated).toBe(offset < 400);
+        expect(out.next_offset).toBe(offset < 1800 ? offset + 900 : undefined);
+        expect(out.truncated).toBe(offset < 1800);
         expect(text(result)).toContain(`### Stops on this page (${out.stops.length})`);
         seen.push(...out.stops.map((stop) => stop.datetime));
       }
-      expect(seen).toHaveLength(450);
+      expect(seen).toHaveLength(1850);
       expect(seen).toEqual(records.map((stop) => stop.datetime));
       expect(h.upstream.count('/stops-force')).toBe(1);
     },
@@ -602,6 +612,26 @@ describe('ukcrime_search_stops', () => {
       expect(out.filters).toEqual([{ field: 'type', value: 'PERSON SEARCH' }]);
     });
 
+    it('matches mixed separators across filters and keeps the published labels', async () => {
+      forceRoute([
+        stopRecord({
+          age_range: '18-24',
+          outcome: 'Summons / charged by post',
+          object_of_search: 'Controlled drugs',
+          outcome_linked_to_object_of_search: true,
+        }),
+      ]);
+      const result = await filtered([
+        { field: 'age_range', value: '18–24' },
+        { field: 'outcome', value: 'summons/charged_by post' },
+        { field: 'object_of_search', value: 'controlled-— _drugs' },
+        { field: 'outcome_linked_to_object_of_search', value: true },
+      ]);
+      expect(data(result).by_outcome).toEqual([{ value: 'Summons / charged by post', count: 1 }]);
+      expect(text(result)).toContain('Summons / charged by post');
+      expect(data(await filtered([{ field: 'object_of_search', value: 'drugs' }])).total).toBe(0);
+    });
+
     it('matches the whole value, not a substring', async () => {
       forceRoute();
       expect(data(await filtered([{ field: 'type', value: 'search' }])).total).toBe(0);
@@ -834,7 +864,7 @@ describe('ukcrime_search_stops', () => {
         'offset 16 is past the last of 16 stops; omit offset to start from the first.',
       );
       const capped = data(await onStreet('granby street', { limit: 500 }));
-      expect([capped.cap, capped.shown, capped.truncated]).toEqual([200, 16, false]);
+      expect([capped.cap, capped.shown, capped.truncated]).toEqual([500, 16, false]);
       expect(h.upstream.count('/stops-force')).toBe(1);
     });
 
@@ -1289,7 +1319,7 @@ describe('ukcrime_search_stops', () => {
     it('describes force_published and located_forces by the forces found, not every force the area falls in', () => {
       const shape = searchStopsTool.output.shape;
       expect(shape.force_published.description).toBe(
-        "Whether every force found for the area (the one it names, or each located at a point, a polygon's centre and outermost vertices, or a location's map point) published stop and search this month, or in every month of a range: false when any month was missed. Otherwise absent when no force was found, when a month has no row in the publication list, or when none of those found is missing yet a polygon point could not be looked up.",
+        "Whether every force found for the area (the one it names, or each located at a point's centre and four cardinal edges, a polygon's centre and outermost vertices, or a location's map point) published stop and search this month, or in every month of a range: false when any month was missed. Otherwise absent when no force was found, when a month has no row in the publication list, or when none of those found is missing yet a circle or polygon sample could not be looked up.",
       );
       expect(shape.area.shape.located_forces.description).toBe(
         "For 'polygon': forces its bounding-box centre and outermost vertices were located in, sorted; a point whose lookup failed adds none. Absent when none was located.",
@@ -1996,7 +2026,7 @@ describe('ukcrime_search_stops', () => {
       expect(error.code).toBe(JsonRpcErrorCode.ValidationError);
       expect(error.data.reason).toBe('month_out_of_range');
       expect(error.message).toBe(
-        '2023-08 is before 2023-09, the earliest month data.police.uk still serves.',
+        "2023-08 is before 2023-09, the earliest month the API serves. For force-wide crime history from 2010-12, use ukcrime_search_crimes with area 'force'.",
       );
       expect(h.upstream.count('/stops-force')).toBe(0);
     });
@@ -2244,7 +2274,7 @@ describe('ukcrime_search_stops', () => {
       const { ctx, output } = await run({ ...POINT, month: '2026-07' });
       expect(output).toMatchObject({ total: 6 });
       const log = ctx.log as MockContextLogger;
-      expect(log.calls.filter((c) => c.level === 'warning')).toHaveLength(1);
+      expect(log.calls.filter((c) => c.level === 'warning')).toHaveLength(5);
       expect(log.calls.some((c) => c.level === 'error')).toBe(false);
     });
 
@@ -2405,7 +2435,7 @@ describe('ukcrime_search_stops', () => {
       pointRoutes();
       await call({ ...POINT, month: '2026-07' });
       await call({ ...POINT, month: '2026-06' });
-      expect(h.upstream.count('/locate-neighbourhood')).toBe(1);
+      expect(h.upstream.count('/locate-neighbourhood')).toBe(5);
     });
   });
 
@@ -2597,6 +2627,8 @@ describe('ukcrime_search_stops', () => {
         by_gender: [],
         by_outcome_linked_to_object_of_search: [],
         by_removal_of_more_than_outer_clothing: [],
+        locations_total: 0,
+        top_locations: [],
         stops: [],
       });
       const rendered =
@@ -2625,6 +2657,8 @@ describe('ukcrime_search_stops', () => {
             by_gender: [],
             by_outcome_linked_to_object_of_search: [],
             by_removal_of_more_than_outer_clothing: [],
+            locations_total: 0,
+            top_locations: [],
             stops: [],
             ...extra,
           }) ?? []

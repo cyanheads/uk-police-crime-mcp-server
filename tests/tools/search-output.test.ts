@@ -12,16 +12,54 @@ import {
   AreaEchoSchema,
   breakdownSchema,
   byMonthSchema,
+  CRIME_LOCATION_COUNTS,
+  LOCATION_COUNTS,
   LocationSchema,
+  locationTally,
   MonthTotalSchema,
   renderArea,
   renderBreakdown,
   renderByMonth,
   renderLocation,
+  renderLocations,
   SEARCH_ENRICHMENT,
   SEARCH_ENRICHMENT_TRAILER,
 } from '@/mcp-server/tools/search-output.js';
 import { AREA_KINDS } from '@/services/police-api/area.js';
+
+describe('map points', () => {
+  it('groups archive records by coordinates and breaks ties by latitude then longitude', () => {
+    const point = (latitude: number, longitude: number) => ({
+      street_name: 'On or near Example Street',
+      map_point: { latitude, longitude },
+    });
+    const rows = [point(53, 0), point(52, 1), undefined, point(52, -1), point(53, 1), point(53, 1)];
+    const notes: string[] = [];
+    const tally = locationTally(rows, (row) => row, 10, notes);
+    expect(tally.locations_total).toBe(4);
+    expect(tally.top_locations).toEqual([
+      { ...point(53, 1), count: 2 },
+      { ...point(52, -1), count: 1 },
+      { ...point(52, 1), count: 1 },
+      { ...point(53, 0), count: 1 },
+    ]);
+    expect(notes).toEqual([]);
+    expect(renderLocations('Crimes', tally)).toContain(
+      '| — | On or near Example Street | 2 | 53, 1 |',
+    );
+    expect(CRIME_LOCATION_COUNTS.top_locations.parse(tally.top_locations)).toEqual(
+      tally.top_locations,
+    );
+    expect(LOCATION_COUNTS.top_locations.safeParse(tally.top_locations).success).toBe(false);
+  });
+
+  it('discloses a clamp even with fewer matches than requested', () => {
+    const notes: string[] = [];
+    const tally = locationTally([], () => undefined, 4001, notes);
+    expect(tally).toEqual({ locations_total: 0, top_locations: [] });
+    expect(notes).toEqual(['Applied locations_limit 4000 instead of 4001, showing 0 of 0 points.']);
+  });
+});
 
 describe('LocationSchema', () => {
   it('requires location_id and street_name and accepts the optional fields', () => {

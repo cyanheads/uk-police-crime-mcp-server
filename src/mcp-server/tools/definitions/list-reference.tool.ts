@@ -1,7 +1,7 @@
 /**
  * @fileoverview ukcrime_list_reference — decodes the vocabulary the other
  * ukcrime tools take: force ids, crime category slugs, a force's neighbourhood
- * ids, and data availability (published months and stop-and-search publishers).
+ * ids, and data availability (monthly publication by force).
  * @module mcp-server/tools/definitions/list-reference.tool
  */
 
@@ -10,12 +10,16 @@ import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { cell, inline } from '@/mcp-server/tools/format-helpers.js';
 import { filterByName } from '@/mcp-server/tools/name-matcher.js';
 import {
+  publicationIndex,
+  publicationNotice,
+  referenceGaps,
+} from '@/mcp-server/tools/publication.js';
+import {
   ATTRIBUTION,
   forceInput,
   monthInput,
   nameContainsInput,
 } from '@/mcp-server/tools/shared-schemas.js';
-import { forceGaps } from '@/services/police-api/known-gaps.js';
 import { BTP_FORCE, getPoliceApiService } from '@/services/police-api/police-api-service.js';
 
 const TOPICS = ['forces', 'categories', 'availability', 'neighbourhoods'] as const;
@@ -31,13 +35,15 @@ const OutputSchema = z.object({
           gaps: z
             .string()
             .optional()
-            .describe('Known coverage gaps, each ending with the date verified. Absent when none.'),
+            .describe(
+              'Known coverage gaps, with verification dates or archive releases. Absent when none are known.',
+            ),
         })
         .describe('One police force.'),
     )
     .optional()
     .describe(
-      "Topic 'forces': the forces data.police.uk lists, plus British Transport Police ('btp'), which ukcrime_search_stops takes with area 'force' and ukcrime_search_crimes with area 'force_unplaced'.",
+      "Topic 'forces': the forces data.police.uk lists, plus British Transport Police ('btp'), which ukcrime_search_stops takes with area 'force' and ukcrime_search_crimes with area 'force' or 'force_unplaced'.",
     ),
   categories: z
     .array(
@@ -57,12 +63,30 @@ const OutputSchema = z.object({
       latest_month: z
         .string()
         .describe('Newest published month, YYYY-MM; the searches default to it.'),
-      earliest_month: z.string().describe('Oldest month served, YYYY-MM (a rolling 36 months).'),
+      earliest_month: z.string().describe('Oldest API month, YYYY-MM (a rolling 36 months).'),
+      publication_as_of: z
+        .string()
+        .optional()
+        .describe(
+          'Archive release checked for crime and outcome publication, YYYY-MM. Absent when unchecked.',
+        ),
       months: z
         .array(
           z
             .object({
               month: z.string().describe('Published month, YYYY-MM.'),
+              crime_missing_forces: z
+                .array(z.string())
+                .optional()
+                .describe(
+                  'Force ids with no street file. Without a force filter, for checked months only.',
+                ),
+              outcomes_missing_forces: z
+                .array(z.string())
+                .optional()
+                .describe(
+                  'Force ids with no outcomes file. Without a force filter, for checked months only.',
+                ),
               stop_search_forces_published: z
                 .number()
                 .describe('Forces, BTP included, that published stop and search.'),
@@ -78,7 +102,15 @@ const OutputSchema = z.object({
       force: z
         .string()
         .optional()
-        .describe('The force the next two lists describe, when force was given.'),
+        .describe('Force id the monthly publication lists describe, when force was given.'),
+      force_crime_missing_months: z
+        .array(z.string())
+        .optional()
+        .describe('Checked months in the selection without a crime file for this force.'),
+      force_outcomes_missing_months: z
+        .array(z.string())
+        .optional()
+        .describe('Checked months in the selection without an outcomes file for this force.'),
       force_stop_search_published_months: z
         .array(z.string())
         .optional()
@@ -90,7 +122,7 @@ const OutputSchema = z.object({
     })
     .optional()
     .describe(
-      "Topic 'availability': the published-month window and stop-and-search publication by month.",
+      "Topic 'availability': the API window, stop and search publishers and missing crime and outcome files.",
     ),
   neighbourhoods: z
     .array(
@@ -118,16 +150,16 @@ type ListReferenceOutput = z.infer<typeof OutputSchema>;
 export const listReferenceTool = tool('ukcrime_list_reference', {
   title: 'List UK Police Reference Data',
   description:
-    "Decode the vocabulary the other ukcrime tools take: police force ids, crime category slugs, a force's neighbourhood ids, and data availability — the published months, and which forces published stop and search in each. Use it when a force, category, neighbourhood id or month is unknown; name_contains filters forces and neighbourhoods by name. The Metropolitan Police has about 680 neighbourhoods, so filter by name there; to get the force and neighbourhood covering a latitude and longitude, call ukcrime_find_neighbourhood instead.",
+    "Decode the vocabulary the other ukcrime tools take: police force ids, crime category slugs, a force's neighbourhood ids, and data availability — the published months, stop and search publishers and missing crime and outcome files by force. Use it when a force, category, neighbourhood id or month is unknown; name_contains filters forces and neighbourhoods by name. The Metropolitan Police has about 680 neighbourhoods, so filter by name there; to get the force and neighbourhood covering a latitude and longitude, call ukcrime_find_neighbourhood instead.",
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: z.object({
     topic: z
       .enum(TOPICS)
       .describe(
-        "What to list: 'forces' (force ids), 'categories' (crime category slugs), 'availability' (published months and stop-and-search publication), or 'neighbourhoods' (one force's neighbourhood ids; needs force).",
+        "What to list: 'forces' (force ids), 'categories' (crime category slugs), 'availability' (monthly publication of crimes, outcomes and stop and search), or 'neighbourhoods' (one force's neighbourhood ids; needs force).",
       ),
     force: forceInput.describe(
-      "Force id such as 'leicestershire', or its name such as 'Leicestershire Police'; case-insensitive, spaces, underscores and hyphens match each other, '&' matches 'and', and a trailing 'Police', 'Police Service' or 'Constabulary' is optional. Required for topic 'neighbourhoods'. On 'availability', where 'btp' (British Transport Police) is also accepted, adds the months this force did and did not publish stop and search. Not accepted on 'forces' or 'categories'.",
+      "Force id such as 'leicestershire', or its name such as 'Leicestershire Police'; case-insensitive, spaces, underscores, hyphens and Unicode dashes (U+2010–U+2015 and U+2212) match each other, '&' matches 'and', and a trailing 'Police', 'Police Service' or 'Constabulary' is optional. Required for topic 'neighbourhoods'. On 'availability', where 'btp' (British Transport Police) is also accepted, lists this force’s stop and search publication and missing crime and outcome months. Not accepted on 'forces' or 'categories'.",
     ),
     name_contains: nameContainsInput.describe(
       "Words that must all appear in the name, in any order, part of a word included — case, accents and punctuation ignored, punctuation in the value splitting words, and a name's '&' also matching 'and' — so the value needs at least one letter or digit. Topics 'forces' and 'neighbourhoods' only.",
@@ -145,7 +177,7 @@ export const listReferenceTool = tool('ukcrime_list_reference', {
       .string()
       .optional()
       .describe(
-        'Why a list is empty — a name filter that matched nothing, or a month that is not published — and what to do instead.',
+        'Unchecked publication or why a list is empty — a name filter that matched nothing, or a month that is not published — and what to do instead.',
       ),
   },
   enrichmentTrailer: { attribution: { label: 'Attribution' } },
@@ -244,10 +276,13 @@ export const listReferenceTool = tool('ukcrime_list_reference', {
           `No forces matched "${nameContains}"; call ukcrime_list_reference with topic 'forces' and no name_contains to browse the full list.`,
         );
       }
+      const index = matches.length ? await publicationIndex(service, ctx, budget) : undefined;
+      const gapNotice = publicationNotice(index);
+      if (matches.length && gapNotice) notices.push(gapNotice);
       result = {
         topic,
         forces: matches.map(({ id, name }) => {
-          const gaps = forceGaps(id);
+          const gaps = referenceGaps(id, index);
           return { id, name, ...(gaps ? { gaps } : {}) };
         }),
       };
@@ -282,13 +317,31 @@ export const listReferenceTool = tool('ukcrime_list_reference', {
             : `${month} is not in data.police.uk's published month list.`,
         );
       }
+      const index = rows.length
+        ? await publicationIndex(service, ctx, budget, availability)
+        : undefined;
+      const months = rows.map((row) => row.month);
+      const checked = months.filter((date) => index?.months.has(date));
+      const notice = publicationNotice(index, months);
+      if (rows.length && notice) notices.push(notice);
       result = {
         topic,
         availability: {
+          ...(index ? { publication_as_of: index.release } : {}),
           latest_month: availability.latest,
           earliest_month: availability.earliest,
           months: rows.map((row) => ({
             month: row.month,
+            ...(!forceEntry && index?.months.has(row.month)
+              ? {
+                  crime_missing_forces: everyForce.filter(
+                    (id) => !index.street.get(id)?.has(row.month),
+                  ),
+                  outcomes_missing_forces: everyForce.filter(
+                    (id) => !index.outcomes.get(id)?.has(row.month),
+                  ),
+                }
+              : {}),
             stop_search_forces_published: row.stopSearchForces.length,
             stop_search_not_published: everyForce.filter(
               (id) => !row.stopSearchForces.includes(id),
@@ -297,6 +350,16 @@ export const listReferenceTool = tool('ukcrime_list_reference', {
           ...(forceEntry
             ? {
                 force: forceEntry.id,
+                ...(index && checked.length
+                  ? {
+                      force_crime_missing_months: checked.filter(
+                        (date) => !index.street.get(forceEntry.id)?.has(date),
+                      ),
+                      force_outcomes_missing_months: checked.filter(
+                        (date) => !index.outcomes.get(forceEntry.id)?.has(date),
+                      ),
+                    }
+                  : {}),
                 force_stop_search_published_months: rows
                   .filter((row) => row.stopSearchForces.includes(forceEntry.id))
                   .map((row) => row.month),
@@ -377,6 +440,8 @@ export const listReferenceTool = tool('ukcrime_list_reference', {
         '',
         `**Latest month:** ${availability.latest_month} · **Earliest month:** ${availability.earliest_month}`,
       );
+      if (availability.publication_as_of)
+        lines.push(`**Crime and outcome archive:** ${availability.publication_as_of}`);
       if (availability.force) {
         const published = availability.force_stop_search_published_months ?? [];
         const missing = availability.force_stop_search_missing_months ?? [];
@@ -386,6 +451,12 @@ export const listReferenceTool = tool('ukcrime_list_reference', {
           `- **Stop and search published:** ${published.length > 0 ? published.join(', ') : '(none)'}`,
           `- **Stop and search not published:** ${missing.length > 0 ? missing.join(', ') : '(none)'}`,
         );
+        if (availability.force_crime_missing_months && availability.force_outcomes_missing_months) {
+          lines.push(
+            `- **Crime files missing:** ${availability.force_crime_missing_months.join(', ') || '(none)'}`,
+            `- **Outcome files missing:** ${availability.force_outcomes_missing_months.join(', ') || '(none)'}`,
+          );
+        }
       }
       if (availability.months.length === 0) {
         lines.push('', '_No months to show._');
@@ -400,6 +471,22 @@ export const listReferenceTool = tool('ukcrime_list_reference', {
           lines.push(
             `| ${row.month} | ${row.stop_search_forces_published} | ${missing || '(none)'} |`,
           );
+        }
+        if (
+          availability.months.some((row) => row.crime_missing_forces || row.outcomes_missing_forces)
+        ) {
+          lines.push(
+            '',
+            '| Month | Crime files missing | Outcome files missing |',
+            '|:--|:--|:--|',
+          );
+          for (const row of availability.months) {
+            const missing = (ids: string[] | undefined) =>
+              ids ? ids.map(cell).join(', ') || '(none)' : 'unknown';
+            lines.push(
+              `| ${row.month} | ${missing(row.crime_missing_forces)} | ${missing(row.outcomes_missing_forces)} |`,
+            );
+          }
         }
       }
     }

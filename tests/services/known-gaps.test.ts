@@ -43,27 +43,26 @@ describe('known-gaps table', () => {
     }
   });
 
-  it('uses only the four source pages the design names', () => {
+  it('uses only the three source pages the design names', () => {
     const sources = new Set(KNOWN_GAPS.map((gap) => gap.source));
     expect([...sources].sort()).toEqual([
       'https://data.police.uk/about/#qa',
-      'https://data.police.uk/changelog/',
       'https://data.police.uk/changelog/#known-issues',
       'https://data.police.uk/docs/method/outcomes-at-location/',
     ]);
   });
 
-  it('dates exactly the facts that start at a month, each read from the release notes and naming its month', () => {
+  it('dates exactly the facts that start at a month, each read from known issues and naming its month', () => {
     const dated = KNOWN_GAPS.filter((gap) => gap.fromMonth !== undefined);
     expect(dated.map((gap) => `${gap.force}:${gap.aspect}:${gap.fromMonth}`).sort()).toEqual([
-      'btp:crime:2025-02',
-      'gloucestershire:crime:2026-02',
-      'gloucestershire:outcomes:2026-02',
+      'avon-and-somerset:locations:2015-10',
+      'btp:asb:2016-04',
+      'greater-manchester:crime:2019-07',
     ]);
     for (const gap of dated) {
       expect(gap.fromMonth).toMatch(/^\d{4}-(0[1-9]|1[0-2])$/);
       expect(gap.text).toContain(`since ${gap.fromMonth}`);
-      expect(gap.source).toBe('https://data.police.uk/changelog/');
+      expect(gap.source).toBe('https://data.police.uk/changelog/#known-issues');
     }
   });
 
@@ -89,10 +88,7 @@ describe('known-gaps table', () => {
         'devon-and-cornwall:outcomes',
         'avon-and-somerset:locations',
         'btp:asb',
-        'btp:crime',
         'btp:outcomes',
-        'gloucestershire:crime',
-        'gloucestershire:outcomes',
       ]),
     );
   });
@@ -114,10 +110,7 @@ describe('known-gaps table', () => {
     );
     expect(marked.sort()).toEqual([
       'btp:asb',
-      'btp:crime',
       'btp:outcomes',
-      'gloucestershire:crime',
-      'gloucestershire:outcomes',
       'greater-manchester:crime',
       'greater-manchester:outcomes',
       'northern-ireland:outcomes',
@@ -137,16 +130,16 @@ describe('publishesNothing', () => {
   });
 
   it.each<[string, string, KnownGapAspect, readonly string[], boolean]>([
-    ['the month before the from-month', 'btp', 'crime', ['2025-01'], false],
-    ['the from-month itself', 'btp', 'crime', ['2025-02'], true],
-    ['months after it', 'btp', 'crime', ['2025-03', '2026-08'], true],
-    ['a range spanning it', 'btp', 'crime', ['2024-12', '2025-01', '2025-02', '2025-03'], false],
-    ['the month before the from-month', 'gloucestershire', 'crime', ['2026-01'], false],
-    ['the from-month itself', 'gloucestershire', 'crime', ['2026-02'], true],
-    ['a range spanning it', 'gloucestershire', 'crime', ['2026-01', '2026-02'], false],
-    ['the month before the from-month', 'gloucestershire', 'outcomes', ['2026-01'], false],
-    ['the from-month itself', 'gloucestershire', 'outcomes', ['2026-02'], true],
-    ['an undated fact in the earliest month', 'greater-manchester', 'crime', ['2023-09'], true],
+    ['before', 'btp', 'asb', ['2016-03'], false],
+    ['at', 'btp', 'asb', ['2016-04'], true],
+    ['after', 'btp', 'asb', ['2016-05', '2026-03'], true],
+    ['spanning', 'btp', 'asb', ['2016-03', '2016-04'], false],
+    ['before', 'greater-manchester', 'crime', ['2019-06'], false],
+    ['at', 'greater-manchester', 'crime', ['2019-07'], true],
+    ['spanning', 'greater-manchester', 'crime', ['2019-06', '2019-07'], false],
+    ['archive determines BTP crime', 'btp', 'crime', ['2025-02'], false],
+    ['backfilled', 'gloucestershire', 'crime', ['2026-02'], false],
+    ['backfilled', 'gloucestershire', 'outcomes', ['2026-02'], false],
   ])('%s: %s %s %j → %s', (_name, force, aspect, months, expected) => {
     expect(publishesNothing([force], aspect, months)).toBe(expected);
   });
@@ -167,34 +160,10 @@ describe('publishesNothing', () => {
       ['2026-07'],
       false,
     ],
-    [
-      'a dated and an undated silent force, inside the dated one',
-      ['gloucestershire', 'greater-manchester'],
-      'crime',
-      ['2026-08'],
-      true,
-    ],
-    [
-      'a dated and an undated silent force, before the dated one',
-      ['gloucestershire', 'greater-manchester'],
-      'crime',
-      ['2026-01'],
-      false,
-    ],
-    [
-      'a dated and an undated silent force, a range spanning the dated one',
-      ['gloucestershire', 'greater-manchester'],
-      'crime',
-      ['2026-01', '2026-02'],
-      false,
-    ],
-    [
-      'a dated silent force beside one publishing',
-      ['gloucestershire', 'leicestershire'],
-      'crime',
-      ['2026-08'],
-      false,
-    ],
+    ['dated force after cutoff', ['greater-manchester'], 'crime', ['2019-08'], true],
+    ['dated force before cutoff', ['greater-manchester'], 'crime', ['2019-06'], false],
+    ['range spanning cutoff', ['greater-manchester'], 'crime', ['2019-06', '2019-07'], false],
+    ['one publishes', ['greater-manchester', 'gloucestershire'], 'crime', ['2026-02'], false],
   ])('a list: %s → %s', (_name, forces, aspect, months, expected) => {
     expect(publishesNothing(forces, aspect, months)).toBe(expected);
   });
@@ -219,7 +188,8 @@ describe('coverageNotes', () => {
   it('returns one note per table entry for the force, in table order', () => {
     for (const force of new Set(KNOWN_GAPS.map((gap) => gap.force))) {
       const expected = KNOWN_GAPS.filter((gap) => gap.force === force).map(
-        (gap) => `${gap.text} ${SUFFIX}`,
+        (gap) =>
+          `${gap.text}${gap.nothingPublished && gap.aspect !== 'asb' ? ' (searched months: 2026-09)' : ''} ${SUFFIX}`,
       );
       expect(coverageNotes(force, ASPECTS, LATE)).toEqual(expected);
     }
@@ -263,28 +233,28 @@ describe('coverageNotes', () => {
   });
 
   it('gives a dated fact no note before its from-month, its note from that month on, and its note for a range spanning it', () => {
-    const btpCrime = (months: readonly string[]) => coverageNotes('btp', ['crime'], months);
-    const note = `British Transport Police has sent no crime data to data.police.uk since 2025-02, so its crime counts from that month on do not measure crime ${SUFFIX}`;
-    expect(btpCrime(['2025-01'])).toEqual([]);
-    expect(btpCrime(['2024-12', '2025-01'])).toEqual([]);
-    expect(btpCrime(['2025-02'])).toEqual([note]);
-    expect(btpCrime(['2026-08'])).toEqual([note]);
-    expect(btpCrime(['2024-12', '2025-01', '2025-02', '2025-03'])).toEqual([note]);
+    const facts = (months: string[]) => coverageNotes('greater-manchester', ['crime'], months);
+    expect(facts(['2019-06'])).toEqual([]);
+    expect(facts(['2019-07'])[0]).toContain('since 2019-07');
+    expect(facts(['2019-06', '2019-07'])).toEqual(facts(['2019-07']));
+    expect(facts(['2026-08'])[0]).toContain('searched months: 2026-08');
+    expect(coverageNotes('avon-and-somerset', ['locations'], ['2015-09'])).toEqual([]);
+    expect(coverageNotes('avon-and-somerset', ['locations'], ['2015-10'])[0]).toContain(
+      'since 2015-10',
+    );
   });
 
-  it('starts both Gloucestershire facts at 2026-02', () => {
-    expect(coverageNotes('gloucestershire', ['crime', 'outcomes'], ['2026-01'])).toEqual([]);
-    expect(coverageNotes('gloucestershire', ['crime', 'outcomes'], ['2026-02'])).toEqual([
-      `Gloucestershire Constabulary has sent no crime data to data.police.uk since 2026-02, so its crime counts from that month on do not measure crime ${SUFFIX}`,
-      `Gloucestershire Constabulary has sent no outcome data to data.police.uk since 2026-02, so its outcome counts from that month on do not measure police outcomes ${SUFFIX}`,
-    ]);
-    expect(coverageNotes('gloucestershire', ['outcomes'], ['2026-01', '2026-02'])).toHaveLength(1);
+  it('has no stale static Gloucestershire or BTP crime absence', () => {
+    expect(coverageNotes('gloucestershire', ['crime', 'outcomes'], ['2026-01', '2026-02'])).toEqual(
+      [],
+    );
+    expect(coverageNotes('btp', ['crime'], ['2025-02'])).toEqual([]);
   });
 
   it('applies an undated fact whatever the months', () => {
-    const early = coverageNotes('greater-manchester', ['crime'], ['2023-09']);
+    const early = coverageNotes('northern-ireland', ['crime'], ['2023-09']);
     expect(early).toHaveLength(1);
-    expect(early).toEqual(coverageNotes('greater-manchester', ['crime'], LATE));
+    expect(early).toEqual(coverageNotes('northern-ireland', ['crime'], LATE));
   });
 });
 
@@ -300,14 +270,15 @@ describe('forceGaps', () => {
         .map((gap) => `${gap.text} ${SUFFIX}`)
         .join(' '),
     );
-    expect(gaps?.match(new RegExp(`verified ${KNOWN_GAPS_VERIFIED}`, 'g'))).toHaveLength(3);
+    expect(gaps?.match(new RegExp(`verified ${KNOWN_GAPS_VERIFIED}`, 'g'))).toHaveLength(2);
     expect(gaps).toContain(
-      'British Transport Police has sent no crime data to data.police.uk since 2025-02',
+      'British Transport Police supplies no anti-social behaviour data since 2016-04',
     );
   });
 
   it('names the from-month of every dated fact', () => {
-    expect(forceGaps('gloucestershire')?.match(/since 2026-02/g)).toHaveLength(2);
+    expect(forceGaps('gloucestershire')).toBeUndefined();
+    expect(forceGaps('greater-manchester')).toContain('since 2019-07');
   });
 
   it('is a single dated sentence for a force with one fact', () => {

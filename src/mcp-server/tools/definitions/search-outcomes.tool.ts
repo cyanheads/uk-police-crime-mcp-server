@@ -40,14 +40,18 @@ import {
   unknownNeighbourhoodMessage,
 } from '@/mcp-server/tools/area-search.js';
 import { cell, inline, quote } from '@/mcp-server/tools/format-helpers.js';
+import { publicationIndex, searchPublication } from '@/mcp-server/tools/publication.js';
 import {
   AreaEchoSchema,
   breakdownSchema,
+  LOCATION_COUNTS,
   LocationSchema,
+  locationTally,
   persistentIdSharedField,
   renderArea,
   renderBreakdown,
   renderLocation,
+  renderLocations,
   SEARCH_ENRICHMENT,
   SEARCH_ENRICHMENT_TRAILER,
 } from '@/mcp-server/tools/search-output.js';
@@ -56,10 +60,10 @@ import {
   categoryInput,
   forceInput,
   limitInput,
+  locationsLimitInput,
   outcomeInput,
 } from '@/mcp-server/tools/shared-schemas.js';
 import { outcomesQuery, parseArea } from '@/services/police-api/area.js';
-import { coverageNotes, publishesNothing } from '@/services/police-api/known-gaps.js';
 import { categoryKey, getPoliceApiService } from '@/services/police-api/police-api-service.js';
 import { compareText } from '@/services/police-api/records.js';
 import type { OutcomeRecord } from '@/services/police-api/types.js';
@@ -154,6 +158,7 @@ const OutputSchema = z.object({
         .describe('A crime month and its count.'),
     )
     .describe('Matched outcomes by the month their crime was recorded, newest first.'),
+  ...LOCATION_COUNTS,
   outcomes: z
     .array(OutcomeSchema)
     .describe(
@@ -198,7 +203,7 @@ function crimeMonthCounts(outcomes: readonly OutcomeRecord[]): OutcomesOutput['b
 export const searchOutcomesTool = tool('ukcrime_search_outcomes', {
   title: 'Search UK Police Outcomes',
   description:
-    "List the police outcomes data.police.uk published for one month inside an area — a point with a 1-mile radius, a polygon, a location_id, or a neighbourhood — for crimes recorded that month or any earlier one. Returns the total, counts by crime category, outcome and the month each crime was recorded, and a page of outcomes, each with its crime and persistent_id. category, outcome and street_name_contains narrow the counts and the page together, so filtering one field and reading another's breakdown gives a cross-tab. An outcome's own month can differ from the month searched, and a crime's earlier steps can be missing here: ukcrime_get_crime_outcomes gives one crime's full sequence, and ukcrime_search_crimes the latest outcome of the crimes recorded in a month. Court results are not published; the result says when a force publishes no outcomes.",
+    "List the police outcomes data.police.uk published for one month inside an area — a point with a 1-mile radius, a polygon, a location_id, or a neighbourhood — for crimes recorded that month or any earlier one. Returns the total, counts by crime category, outcome and the month each crime was recorded, the busiest map points and a page of outcomes, each with its crime and persistent_id. category, outcome and street_name_contains narrow the counts and the page together, so filtering one field and reading another's breakdown gives a cross-tab. An outcome's own month can differ from the month searched, and a crime's earlier steps can be missing here: ukcrime_get_crime_outcomes gives one crime's full sequence, and ukcrime_search_crimes the latest outcome of the crimes recorded in a month. Court results are not published; the result says when a force publishes no outcomes.",
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: z.object({
     area: z
@@ -211,20 +216,21 @@ export const searchOutcomesTool = tool('ukcrime_search_outcomes', {
     polygon: polygonField,
     location_id: locationIdField,
     force: forceInput.describe(
-      "For area 'neighbourhood', with neighbourhood_id: a force id such as 'leicestershire', or its name such as 'Leicestershire Police' (ukcrime_list_reference topic 'forces' lists both); case-insensitive, spaces, underscores and hyphens match each other, '&' matches 'and', and a trailing 'Police', 'Police Service' or 'Constabulary' is optional.",
+      "For area 'neighbourhood', with neighbourhood_id: a force id such as 'leicestershire', or its name such as 'Leicestershire Police' (ukcrime_list_reference topic 'forces' lists both); case-insensitive, spaces, underscores, hyphens and Unicode dashes match each other, '&' matches 'and', and a trailing 'Police', 'Police Service' or 'Constabulary' is optional.",
     ),
     neighbourhood_id: neighbourhoodIdField,
     month: monthField,
     category: categoryInput.describe(
-      "Count only outcomes for crimes in this category: a slug such as 'burglary' or a display name such as 'Violence and sexual offences'; case-insensitive, and spaces, underscores and hyphens match each other ('vehicle_crime' finds 'vehicle-crime'). Omitted or 'all-crime': every category. ukcrime_list_reference topic 'categories' lists them.",
+      "Count only outcomes for crimes in this category: a slug such as 'burglary' or a display name such as 'Violence and sexual offences'; case-insensitive, and runs of whitespace, underscores, slashes, hyphens and Unicode dashes match each other ('vehicle_crime' finds 'vehicle-crime'). Omitted or 'all-crime': every category. ukcrime_list_reference topic 'categories' lists them.",
     ),
     outcome: outcomeInput.describe(
-      "Police outcome to keep: a code such as 'cautioned' or a name such as 'Offender given a caution', as by_outcome lists them, matched whole, ignoring case, with runs of spaces, underscores and hyphens read alike. Narrows the counts and the page together; a value nothing matches returns zero, and the notice lists the codes present.",
+      "Police outcome to keep: a code such as 'cautioned' or a name such as 'Offender given a caution', as by_outcome lists them, matched whole, ignoring case, with runs of whitespace, underscores, slashes, hyphens and Unicode dashes read alike. Narrows the counts and the page together; a value nothing matches returns zero, and the notice lists the codes present.",
     ),
     street_name_contains: streetNameContainsField,
     limit: limitInput(20).describe(
-      'Requested outcomes on this page, 1–10,000; applied cap is at most 200. Default 20.',
+      'Requested outcomes on this page, 1–10,000; applied cap is 1,200. A formatted row typically costs about 360 bytes of text. Default 20.',
     ),
+    locations_limit: locationsLimitInput,
     offset: offsetField,
   }),
   inputAliases: AREA_INPUT_ALIASES,
@@ -343,7 +349,7 @@ export const searchOutcomesTool = tool('ukcrime_search_outcomes', {
   ],
 
   async handler(input, ctx) {
-    const cap = Math.min(input.limit, 200);
+    const cap = Math.min(input.limit, 1200);
     ctx.enrich({
       attribution: ATTRIBUTION,
       data_note: DATA_NOTE,
@@ -374,22 +380,25 @@ export const searchOutcomesTool = tool('ukcrime_search_outcomes', {
     const { spec } = named;
     const { month } = resolution;
 
-    const run = await runAreaQuery(
-      spec,
-      (target) => {
-        // No outcome arm is force-wide, so the target is always a place.
-        if (target.kind === 'force')
-          throw internalError('Outcome searches have no force-wide area.');
-        return {
-          ...outcomesQuery(target, month),
-          ...(spec.kind === 'point' ? { tooLargeHint: POINT_TOO_LARGE } : {}),
-        };
-      },
-      (outcome) => outcome.crime.location?.map_point,
-      service,
-      ctx,
-      budget,
-    );
+    const [run, index] = await Promise.all([
+      runAreaQuery(
+        spec,
+        (target) => {
+          // No outcome arm is force-wide, so the target is always a place.
+          if (target.kind === 'force')
+            throw internalError('Outcome searches have no force-wide area.');
+          return {
+            ...outcomesQuery(target, month),
+            ...(spec.kind === 'point' ? { tooLargeHint: POINT_TOO_LARGE } : {}),
+          };
+        },
+        (outcome) => outcome.crime.location?.map_point,
+        service,
+        ctx,
+        budget,
+      ),
+      publicationIndex(service, ctx, budget, resolution.availability),
+    ]);
     if (run.kind === 'unknown_neighbourhood') {
       throw ctx.fail('unknown_neighbourhood', unknownNeighbourhoodMessage(run));
     }
@@ -434,14 +443,19 @@ export const searchOutcomesTool = tool('ukcrime_search_outcomes', {
 
     const notes: string[] = [];
     if (resolution.defaulted) notes.push(monthDefaultedNote(month));
-    // Every outcomes area is placed on the map, so a force's missing coordinates (`locations`) hide outcomes here too.
-    for (const force of run.forces) {
-      notes.push(...coverageNotes(force, ['outcomes', 'locations'], [month]));
-    }
     const partial = partialLocateNote(run);
+    const publication = searchPublication(
+      'outcomes',
+      run.forces,
+      [month],
+      !!partial,
+      new Map(index ? [[month, index]] : []),
+      spec.kind,
+    );
+    notes.push(...publication.notes);
     if (partial) notes.push(partial);
     // Where every force the area falls in publishes no outcomes for the month, its coverage note alone explains a zero.
-    const zeroExplained = !partial && publishesNothing(run.forces, 'outcomes', [month]);
+    const zeroExplained = publication.silent;
     if (total === 0) {
       const outside = outsideCoverageNote(spec, run);
       if (outside) notes.push(outside);
@@ -466,6 +480,12 @@ export const searchOutcomesTool = tool('ukcrime_search_outcomes', {
       const several = matchedStreetsNote(matched, (outcome) => outcome.crime.location);
       if (several) notes.push(several);
     }
+    const locations = locationTally(
+      matched,
+      (outcome) => outcome.crime.location,
+      input.locations_limit,
+      notes,
+    );
     const paging = pagingNote('outcomes', input.offset, page, total);
     if (paging) notes.push(paging);
     if (notes.length > 0) ctx.enrich.notice(notes.join(' '));
@@ -481,6 +501,7 @@ export const searchOutcomesTool = tool('ukcrime_search_outcomes', {
       unfiltered_total: run.records.length,
       by_outcome: outcomeCounts(matched),
       by_crime_month: crimeMonthCounts(matched),
+      ...locations,
       outcomes,
       ...(page.nextOffset !== undefined ? { next_offset: page.nextOffset } : {}),
     };
@@ -520,6 +541,7 @@ export const searchOutcomesTool = tool('ukcrime_search_outcomes', {
       }
     }
 
+    lines.push(...renderLocations('Outcomes', result));
     lines.push('', `### Outcomes on this page (${result.outcomes.length})`);
     if (result.outcomes.length === 0) lines.push('', '_None._');
     else lines.push('');

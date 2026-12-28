@@ -8,7 +8,9 @@
 
 import { z } from '@cyanheads/mcp-ts-core';
 import { AREA_KINDS } from '@/services/police-api/area.js';
+import { compareDigits } from '@/services/police-api/records.js';
 import { cell, inline } from './format-helpers.js';
+import { MAX_LOCATIONS } from './shared-schemas.js';
 
 /** A record's location — the anonymised map point and its street. */
 export const LocationSchema = z
@@ -40,6 +42,135 @@ export const LocationSchema = z
 
 export type LocationOutput = z.infer<typeof LocationSchema>;
 
+const apiPoint = LocationSchema.pick({ location_id: true, street_name: true, map_point: true })
+  .extend({ count: z.number().describe('Matched records at this point.') })
+  .describe('An anonymised map point and its count.');
+const archivePoint = apiPoint
+  .omit({ location_id: true })
+  .required({ map_point: true })
+  .describe('An archive point identified by coordinates.');
+type ApiPoint = z.infer<typeof apiPoint>;
+type ArchivePoint = z.infer<typeof archivePoint>;
+type CountedPoint = ApiPoint | ArchivePoint;
+type Point = Omit<ApiPoint, 'count'> | Omit<ArchivePoint, 'count'>;
+
+/** Map fields for searches over API records. */
+export const LOCATION_COUNTS = {
+  locations_total: z
+    .number()
+    .describe('Distinct points across all matches with a location, before paging.'),
+  top_locations: z
+    .array(apiPoint)
+    .describe(
+      'Busiest points by count, then numeric location id. If locations_total exceeds the number shown, raise locations_limit up to 4,000.',
+    ),
+};
+
+/** Crime archives lack API ids. Unplaced crime searches omit both fields. */
+export const CRIME_LOCATION_COUNTS = {
+  locations_total: LOCATION_COUNTS.locations_total
+    .optional()
+    .describe("Distinct matched map points. Absent for 'force_unplaced'."),
+  top_locations: z
+    .array(z.union([apiPoint, archivePoint]).describe('A point and its crime count.'))
+    .optional()
+    .describe(
+      "Busiest points by count, then numeric location id or archive coordinates. If locations_total exceeds the number shown, raise locations_limit up to 4,000. Absent for 'force_unplaced'.",
+    ),
+};
+
+function orderPoints(a: CountedPoint, b: CountedPoint): number {
+  if (a.count !== b.count) return b.count - a.count;
+  if ('location_id' in a)
+    return 'location_id' in b ? compareDigits(a.location_id, b.location_id) : -1;
+  if ('location_id' in b) return 1;
+  return (
+    a.map_point.latitude - b.map_point.latitude || a.map_point.longitude - b.map_point.longitude
+  );
+}
+
+/** Count placed matches across the entire date range, independently of row paging. */
+export function locationTally<Row>(
+  rows: readonly Row[],
+  locationOf: (row: Row) => Omit<ApiPoint, 'count'> | undefined,
+  limit: number,
+  notes: string[],
+): { locations_total: number; top_locations: ApiPoint[] };
+export function locationTally<Row>(
+  rows: readonly Row[],
+  locationOf: (row: Row) => Point | undefined,
+  limit: number,
+  notes: string[],
+): { locations_total: number; top_locations: CountedPoint[] };
+export function locationTally<Row>(
+  rows: readonly Row[],
+  locationOf: (row: Row) => Point | undefined,
+  limit: number,
+  notes: string[],
+) {
+  const counts = new Map<string, CountedPoint>();
+  for (const row of rows) {
+    const location = locationOf(row);
+    if (!location) continue;
+    const key =
+      'location_id' in location
+        ? location.location_id
+        : `${location.map_point.latitude},${location.map_point.longitude}`;
+    const entry = counts.get(key);
+    if (entry) entry.count++;
+    else if ('location_id' in location)
+      counts.set(key, {
+        location_id: location.location_id,
+        street_name: location.street_name,
+        count: 1,
+        ...(location.map_point ? { map_point: location.map_point } : {}),
+      });
+    else
+      counts.set(key, {
+        street_name: location.street_name,
+        map_point: location.map_point,
+        count: 1,
+      });
+  }
+  const top_locations = Array.from(counts.values())
+    .sort(orderPoints)
+    .slice(0, Math.min(limit, MAX_LOCATIONS));
+  if (limit > MAX_LOCATIONS)
+    notes.push(
+      `Applied locations_limit ${MAX_LOCATIONS} instead of ${limit}, showing ${top_locations.length} of ${counts.size} points.`,
+    );
+  else if (counts.size > MAX_LOCATIONS && limit === MAX_LOCATIONS)
+    notes.push(
+      `Showing ${MAX_LOCATIONS} of ${counts.size} points. Narrow the search to see other points.`,
+    );
+  return { locations_total: counts.size, top_locations };
+}
+
+/** Table and distinct count, including a zero count when no match has a location. */
+export function renderLocations(
+  noun: string,
+  result: { locations_total?: number | undefined; top_locations?: CountedPoint[] | undefined },
+): string[] {
+  const { locations_total, top_locations } = result;
+  if (!top_locations || locations_total === undefined) return [];
+  const lines = [
+    '',
+    `**Map points shown:** ${top_locations.length} of ${locations_total}`,
+    '',
+    '### Busiest anonymised map points',
+    '',
+  ];
+  if (!top_locations.length) return [...lines, '_None._'];
+  lines.push(`| Location id | Street | ${noun} | Anonymised map point |`, '|:--|:--|--:|:--|');
+  for (const spot of top_locations) {
+    const point = spot.map_point ? `${spot.map_point.latitude}, ${spot.map_point.longitude}` : '—';
+    lines.push(
+      `| ${'location_id' in spot ? cell(spot.location_id) : '—'} | ${cell(spot.street_name)} | ${spot.count} | ${point} |`,
+    );
+  }
+  return lines;
+}
+
 /** Flag set on a crime record when another distinct crime id in the fetched set shares its `persistent_id`. */
 export const persistentIdSharedField = z
   .literal(true)
@@ -64,11 +195,15 @@ export const AreaEchoSchema = z
     located_force: z
       .string()
       .optional()
-      .describe("Force covering the point, or the location's map point, when located."),
+      .describe(
+        "Force covering the centre of the point search, or the location's map point, when located.",
+      ),
     located_neighbourhood: z
       .string()
       .optional()
-      .describe("Neighbourhood covering the point, or the location's map point, when located."),
+      .describe(
+        "Neighbourhood covering the centre of the point search, or the location's map point, when located.",
+      ),
     located_forces: z
       .array(z.string().describe('Force id.'))
       .optional()

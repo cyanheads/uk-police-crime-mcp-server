@@ -9,8 +9,10 @@
 
 import type { MockContextLogger } from '@cyanheads/mcp-ts-core/testing';
 import { describe, expect, it, vi } from 'vitest';
+import { type AreaTarget, crimesQuery } from '@/services/police-api/area.js';
 import {
   boundaryBody,
+  crimeRecord,
   forceDetailBody,
   jsonOk,
   locateBody,
@@ -313,6 +315,96 @@ describe('PoliceApiService caches', () => {
         first.kind === 'found' && second.kind === 'found' && second.value === first.value,
       ).toBe(true);
       expect(normalized).toBe(1);
+    });
+  });
+
+  describe('crime category cache reuse', () => {
+    const point = { kind: 'point', lat: 52.63, lng: -1.13 } as const;
+    const run = (target: AreaTarget, category: string, month = '2026-08') =>
+      settle(h.service.queryArea(crimesQuery(target, category, month), h.ctx, h.budget()));
+    const rows = [
+      crimeRecord({ id: 12, category: 'burglary' }),
+      crimeRecord({ id: 14, category: 'shoplifting' }),
+      crimeRecord({ id: 11, category: 'burglary' }),
+    ];
+
+    it('uses the narrow endpoint when cold and keeps exact hits separate by month and area', async () => {
+      h.upstream.route('GET', '/crimes-street/burglary', jsonOk([rows[0]]));
+      await run(point, 'burglary');
+      await run(point, 'burglary');
+      await run(point, 'burglary', '2026-07');
+      await run({ ...point, lng: -1.14 }, 'burglary');
+      expect(h.upstream.count('/crimes-street/burglary')).toBe(3);
+      expect(h.upstream.count('/crimes-street/all-crime')).toBe(0);
+    });
+
+    it.each([
+      { target: point, method: 'GET', path: '/crimes-street/all-crime' },
+      {
+        target: {
+          kind: 'polygon',
+          vertices: [
+            { latitude: 52, longitude: -1 },
+            { latitude: 53, longitude: -1 },
+            { latitude: 52, longitude: -2 },
+          ],
+        },
+        method: 'POST',
+        path: '/crimes-street/all-crime',
+      },
+      {
+        target: { kind: 'force', force: 'leicestershire' },
+        method: 'GET',
+        path: '/crimes-no-location',
+      },
+    ] as const)(
+      'reuses the full $target.kind response for single and range reads without mutating it',
+      async ({ target, method, path }) => {
+        h.upstream.route(method, path, jsonOk(rows));
+        h.upstream.route(method, '/crimes-street/burglary', jsonOk([rows[0], rows[2]]));
+        h.upstream.route(method, '/crimes-street/other-theft', jsonOk([]));
+        const all = await run(target, 'all-crime');
+        const filtered = await run(target, 'burglary');
+        const ranged = await settle(
+          h.service.queryRangeMonth(crimesQuery(target, 'burglary', '2026-08'), h.ctx, h.budget()),
+        );
+        const empty = await run(target, 'other-theft');
+        expect(h.upstream.calls).toHaveLength(1);
+        expect(all).toMatchObject({ value: [{ id: '11' }, { id: '12' }, { id: '14' }] });
+        expect(filtered).toMatchObject({ kind: 'found', value: [{ id: '11' }, { id: '12' }] });
+        expect(ranged).toEqual(filtered);
+        expect(empty).toEqual({ kind: 'found', value: [], weight: 0 });
+        expect(filtered.kind === 'found' && filtered.weight).toBeCloseTo(
+          (new TextEncoder().encode(JSON.stringify(rows)).length * 1.25 * 2) / 3,
+        );
+      },
+    );
+
+    it('derives empty hits without extending their lifetime or storing the subset', async () => {
+      h.upstream.route('GET', '/crimes-street/all-crime', jsonOk([]));
+      h.upstream.route('GET', '/crimes-street/burglary', jsonOk([rows[0]]));
+      await run(point, 'all-crime');
+      await vi.advanceTimersByTimeAsync(14 * MINUTE);
+      expect(await run(point, 'burglary')).toEqual({ kind: 'found', value: [], weight: 0 });
+      await vi.advanceTimersByTimeAsync(MINUTE + 1);
+      expect(await run(point, 'burglary')).toMatchObject({ value: [{ id: '12' }] });
+      expect(h.upstream.count('/crimes-street/burglary')).toBe(1);
+    });
+
+    it('does not reuse another month or point, or an entry invalidated by a new release', async () => {
+      h.upstream.route('GET', '/crimes-street/all-crime', jsonOk(rows));
+      h.upstream.route('GET', '/crimes-street/burglary', jsonOk([]));
+      await settle(h.service.getAvailability(h.ctx, h.budget()));
+      await vi.advanceTimersByTimeAsync(50 * MINUTE);
+      await run(point, 'all-crime');
+      expect(await run(point, 'burglary', '2026-07')).toMatchObject({ value: [] });
+      expect(await run({ ...point, lat: 51 }, 'burglary')).toMatchObject({ value: [] });
+      expect(await run(point, 'burglary')).toMatchObject({ value: [{ id: '11' }, { id: '12' }] });
+      h.upstream.route('GET', '/crimes-street-dates', jsonOk(streetDatesBody({ to: '2026-09' })));
+      await vi.advanceTimersByTimeAsync(10 * MINUTE + 1);
+      await settle(h.service.getAvailability(h.ctx, h.budget()));
+      expect(await run(point, 'burglary')).toMatchObject({ value: [] });
+      expect(h.upstream.count('/crimes-street/burglary')).toBe(3);
     });
   });
 

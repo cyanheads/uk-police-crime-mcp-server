@@ -25,12 +25,7 @@ export interface SingleFlightOptions {
   /** Maximum lifetime of a shared flight and ceiling on each waiter's own deadline. */
   readonly flightDeadlineMs: number;
   /** Maps a raw flight error to a caller-facing error using the waiter's own deadlineHint and sent flag. */
-  readonly mapFailure: (
-    error: unknown,
-    deadlineHint: string | undefined,
-    now: number,
-    sent: boolean,
-  ) => unknown;
+  readonly mapFailure: (error: unknown, deadlineHint: string | undefined, sent: boolean) => unknown;
   /** Maximum retries after attempt 1 (so total attempts = `maxRetries + 1`). */
   readonly maxRetries: number;
   /** Minimum time required for the next attempt after honoring an upstream Retry-After. */
@@ -276,7 +271,7 @@ export class SingleFlightGroup<V> {
             const waiterCapAt = this.waiterDeadlineAt(waiter, flightCapAt);
             if (now + waitMs <= waiterCapAt - this.options.minAttemptAfterWaitMs) continue;
             this.detachWaiter(flight, waiter);
-            const mapped = this.options.mapFailure(rawError, waiter.deadlineHint, now, flight.sent);
+            const mapped = this.options.mapFailure(rawError, waiter.deadlineHint, flight.sent);
             if (waiter.ctx) this.options.onWaiterError?.(mapped, waiter.ctx);
             waiter.reject(mapped);
           }
@@ -331,10 +326,9 @@ export class SingleFlightGroup<V> {
     this.cleanupFlight(flight);
     const waiters = [...flight.waiters];
     flight.waiters.clear();
-    const now = this.options.now();
     for (const waiter of waiters) {
       waiter.cleanup();
-      const mapped = this.options.mapFailure(error, waiter.deadlineHint, now, flight.sent);
+      const mapped = this.options.mapFailure(error, waiter.deadlineHint, flight.sent);
       if (waiter.ctx) this.options.onWaiterError?.(mapped, waiter.ctx);
       waiter.reject(mapped);
     }

@@ -9,7 +9,7 @@
  * @module tests/shared/name-matcher.test
  */
 
-import fc from 'fast-check';
+import * as fc from 'fast-check';
 import { describe, expect, it } from 'vitest';
 import {
   filterByName,
@@ -118,8 +118,8 @@ describe('nameMatcher (the name_contains rule)', () => {
     );
     const text = fc.string({ unit, maxLength: 12 });
 
-    it('for independent values and names', () => {
-      fc.assert(
+    it('for independent values and names', async () => {
+      await fc.assert(
         fc.property(
           text,
           text,
@@ -129,9 +129,9 @@ describe('nameMatcher (the name_contains rule)', () => {
       );
     });
 
-    it('for names built around the value, where the matcher before the move mostly matched', () => {
+    it('for names built around the value, where the matcher before the move mostly matched', async () => {
       let matched = 0;
-      fc.assert(
+      await fc.assert(
         fc.property(text, text, text, (before, value, after) => {
           const name = `${before}${value}${after}`;
           if (!matchedBefore(value, name)) return true;
@@ -143,10 +143,10 @@ describe('nameMatcher (the name_contains rule)', () => {
       expect(matched).toBeGreaterThan(2500);
     });
 
-    it('for names that are the value with punctuation, & among it, inserted between its characters', () => {
+    it('for names that are the value with punctuation, & among it, inserted between its characters', async () => {
       const between = fc.array(fc.constantFrom('', '&', '＆', '-', "'", '.'), { maxLength: 13 });
       let matched = 0;
-      fc.assert(
+      await fc.assert(
         fc.property(text, between, (value, inserts) => {
           const name = [...value].map((char, i) => `${inserts[i] ?? ''}${char}`).join('');
           if (!matchedBefore(value, name)) return true;

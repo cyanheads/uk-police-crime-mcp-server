@@ -16,12 +16,15 @@ import {
   PoliceApiService,
 } from '@/services/police-api/police-api-service.js';
 import type { CallBudget } from '@/services/police-api/types.js';
+import { archiveFetch } from './archive.js';
 import {
   API_BASE,
   categoriesBody,
   forcesBody,
   jsonOk,
+  LATEST_MONTH,
   lastUpdatedBody,
+  monthsBetween,
   type Responder,
   streetDatesBody,
 } from './police-api-upstream.js';
@@ -267,6 +270,45 @@ export function useServiceHarness(options: { reference?: boolean } = {}): Servic
   };
 }
 
+/** Synthetic archive served only to tool tests. Keep API counts independent of S3 reads. */
+function publicationFixture() {
+  const files = new Map<string, string>();
+  const forces = [
+    ...forcesBody().map(({ id }) => id),
+    'btp',
+    'derbyshire',
+    'gloucestershire',
+    'cheshire',
+    'cumbria',
+    'city-of-london',
+    'south-wales',
+  ];
+  for (const month of monthsBetween('2023-09', LATEST_MONTH)) {
+    for (const force of forces) {
+      if (
+        (force === 'derbyshire' && month === '2026-02') ||
+        force === 'greater-manchester' ||
+        (force === 'south-wales' && month === LATEST_MONTH)
+      )
+        continue;
+      const stem = `${month}/${month}-${force}`;
+      if (force !== 'btp' || month < '2025-02')
+        files.set(
+          `${stem}-street.csv`,
+          'x'.repeat(force === 'dyfed-powys' && month === '2024-03' ? 3 : 100),
+        );
+      if (
+        force !== 'btp' &&
+        force !== 'northern-ireland' &&
+        !(force === 'cumbria' && month === '2025-05')
+      )
+        files.set(`${stem}-outcomes.csv`, 'x');
+    }
+  }
+  return archiveFetch(LATEST_MONTH, files);
+}
+let defaultArchive: Upstream['fetch'] | undefined;
+
 /** The process-wide service a tool handler reads, over a fresh upstream, rebuilt for every test. */
 export interface ToolHarness {
   readonly service: PoliceApiService;
@@ -278,7 +320,9 @@ export interface ToolHarness {
  * `initPoliceApiService` over a fresh upstream (reference routes registered
  * unless `reference: false`), disposed afterwards.
  */
-export function useToolHarness(options: { reference?: boolean } = {}): ToolHarness {
+export function useToolHarness(
+  options: { reference?: boolean; archive?: Upstream['fetch'] } = {},
+): ToolHarness {
   let current: { service: PoliceApiService; upstream: Upstream } | undefined;
   const live = () => {
     if (!current) throw new Error('useToolHarness: read outside a test');
@@ -289,9 +333,23 @@ export function useToolHarness(options: { reference?: boolean } = {}): ToolHarne
     installVirtualClock();
     const upstream = createUpstream();
     if (options.reference !== false) upstream.referenceRoutes();
+    const fetch: Upstream['fetch'] = (input, init) => {
+      if (options.archive && new URL(input).origin === 'https://policeuk-data.s3.amazonaws.com')
+        return options.archive(input, init);
+      if (
+        (input === `https://policeuk-data.s3.amazonaws.com/archive/${LATEST_MONTH}.zip` ||
+          input === 'https://policeuk-data.s3.amazonaws.com/archive/2026-09.zip') &&
+        (!init?.method || init.method === 'GET') &&
+        new Headers(init?.headers).has('range')
+      ) {
+        defaultArchive ??= publicationFixture();
+        return defaultArchive(input, init);
+      }
+      return upstream.fetch(input, init);
+    };
     current = {
-      upstream,
-      service: initPoliceApiService({ fetch: upstream.fetch, now: () => Date.now() }),
+      upstream: { ...upstream, fetch },
+      service: initPoliceApiService({ fetch, now: () => Date.now() }),
     };
   });
   afterEach(() => {

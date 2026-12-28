@@ -49,18 +49,27 @@ import {
   AreaEchoSchema,
   breakdownSchema,
   byMonthSchema,
+  LOCATION_COUNTS,
   LocationSchema,
+  locationTally,
   MonthTotalSchema,
   renderArea,
   renderBreakdown,
   renderByMonth,
   renderLocation,
+  renderLocations,
   SEARCH_ENRICHMENT,
   SEARCH_ENRICHMENT_TRAILER,
 } from '@/mcp-server/tools/search-output.js';
-import { ATTRIBUTION, forceInput, limitInput } from '@/mcp-server/tools/shared-schemas.js';
+import {
+  ATTRIBUTION,
+  forceInput,
+  limitInput,
+  locationsLimitInput,
+} from '@/mcp-server/tools/shared-schemas.js';
 import { type AreaTarget, stopsQuery } from '@/services/police-api/area.js';
 import {
+  categoryKey,
   getPoliceApiService,
   type PoliceApiService,
 } from '@/services/police-api/police-api-service.js';
@@ -110,13 +119,11 @@ function matchStops(
   onStreet: ((location: StopRecord['location']) => boolean) | undefined,
 ): readonly StopRecord[] {
   if (filters.length === 0 && !onStreet) return stops;
+  const keys = filters.map(({ field, value }) => ({ field, key: categoryKey(value) }));
   return stops.filter(
     (stop) =>
       (!onStreet || onStreet(stop.location)) &&
-      filters.every(
-        ({ field, value }) =>
-          (stopValue(stop, field) ?? NOT_RECORDED).toLowerCase() === value.toLowerCase(),
-      ),
+      keys.every(({ field, key }) => categoryKey(stopValue(stop, field) ?? NOT_RECORDED) === key),
   );
 }
 
@@ -156,7 +163,7 @@ const StopFilterInput = z
         z.union([z.string().min(1).max(200), z.boolean()]),
       )
       .describe(
-        "Value to match exactly, case-insensitively, as the breakdowns show it: 'true' or 'false' for outcome_linked_to_object_of_search and removal_of_more_than_outer_clothing (a JSON true or false reads the same), and '(not recorded)' for stops with no value.",
+        "Match the whole breakdown value, ignoring case and treating runs of whitespace, underscores, slashes, hyphens and Unicode dashes alike. Use 'true' or 'false' for outcome_linked_to_object_of_search and removal_of_more_than_outer_clothing (a JSON true or false reads the same), and '(not recorded)' for stops with no value.",
       ),
   })
   .strict()
@@ -235,7 +242,7 @@ const OutputSchema = z.object({
     .boolean()
     .optional()
     .describe(
-      "Whether every force found for the area (the one it names, or each located at a point, a polygon's centre and outermost vertices, or a location's map point) published stop and search this month, or in every month of a range: false when any month was missed. Otherwise absent when no force was found, when a month has no row in the publication list, or when none of those found is missing yet a polygon point could not be looked up.",
+      "Whether every force found for the area (the one it names, or each located at a point's centre and four cardinal edges, a polygon's centre and outermost vertices, or a location's map point) published stop and search this month, or in every month of a range: false when any month was missed. Otherwise absent when no force was found, when a month has no row in the publication list, or when none of those found is missing yet a circle or polygon sample could not be looked up.",
     ),
   by_month: byMonthSchema(
     MonthTotalSchema.extend({
@@ -268,6 +275,7 @@ const OutputSchema = z.object({
   by_removal_of_more_than_outer_clothing: breakdownSchema(
     "Matched stops by whether more than outer clothing was removed ('true', 'false' or '(not recorded)' where the force sent no value, as some do for vehicle-only searches), most first.",
   ),
+  ...LOCATION_COUNTS,
   stops: z
     .array(StopSchema)
     .describe('This page of matched stops, oldest first, then by location_id.'),
@@ -338,7 +346,7 @@ async function forceNames(
 export const searchStopsTool = tool('ukcrime_search_stops', {
   title: 'Search UK Police Stop and Search',
   description:
-    "Search police stop and search records for one month, or with month_from a range of up to 12 months, inside an area — a point with a 1-mile radius, a polygon, a location_id from an earlier result, or a police neighbourhood — or across a whole force with area 'force', which includes stops the force could not place. Returns the total and counts by search type, self-defined and officer-defined ethnicity, outcome, object of search, legislation, age range, gender, whether the outcome was linked to the object of search, and whether more than outer clothing was removed, each month's total for a range, and a page of stops. filters and street_name_contains narrow the counts and the page together, so filtering one field and reading another's breakdown gives a cross-tab. Forces skip months and some publish none; the result names each force it finds for the area that did not publish, with the months it skipped.",
+    "Search police stop and search records for one month, or with month_from a range of up to 12 months, inside an area — a point with a 1-mile radius, a polygon, a location_id from an earlier result, or a police neighbourhood — or across a whole force with area 'force', which includes stops the force could not place. Returns the total and counts by search type, self-defined and officer-defined ethnicity, outcome, object of search, legislation, age range, gender, whether the outcome was linked to the object of search, and whether more than outer clothing was removed, each month's total for a range, the busiest map points and a page of stops. filters and street_name_contains narrow the counts and the page together, so filtering one field and reading another's breakdown gives a cross-tab. Forces skip months and some publish none; the result names each force it finds for the area that did not publish, with the months it skipped.",
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: z.object({
     area: z
@@ -351,7 +359,7 @@ export const searchStopsTool = tool('ukcrime_search_stops', {
     polygon: polygonField,
     location_id: locationIdField,
     force: forceInput.describe(
-      "Force id such as 'leicestershire', or its name such as 'Leicestershire Police' (ukcrime_list_reference topic 'forces' lists both); case-insensitive, spaces, underscores and hyphens match each other, '&' matches 'and', and a trailing 'Police', 'Police Service' or 'Constabulary' is optional. For area 'neighbourhood' (with neighbourhood_id) and 'force' (alone), where 'btp' (British Transport Police) is also accepted.",
+      "Force id such as 'leicestershire', or its name such as 'Leicestershire Police' (ukcrime_list_reference topic 'forces' lists both); case-insensitive, spaces, underscores, hyphens and Unicode dashes match each other, '&' matches 'and', and a trailing 'Police', 'Police Service' or 'Constabulary' is optional. For area 'neighbourhood' (with neighbourhood_id) and 'force' (alone), where 'btp' (British Transport Police) is also accepted.",
     ),
     neighbourhood_id: neighbourhoodIdField,
     month: rangeEndMonthField,
@@ -371,8 +379,9 @@ export const searchStopsTool = tool('ukcrime_search_stops', {
       ),
     street_name_contains: streetNameContainsField,
     limit: limitInput(15).describe(
-      'Requested stops on this page, 1–10,000; applied cap is at most 200. Default 15.',
+      'Requested stops on this page, 1–10,000; applied cap is 900. A formatted row typically costs about 530 bytes of text. Default 15.',
     ),
+    locations_limit: locationsLimitInput,
     offset: offsetField,
   }),
   inputAliases: AREA_INPUT_ALIASES,
@@ -499,7 +508,7 @@ export const searchStopsTool = tool('ukcrime_search_stops', {
   ],
 
   async handler(input, ctx) {
-    const cap = Math.min(input.limit, 200);
+    const cap = Math.min(input.limit, 900);
     ctx.enrich({
       attribution: ATTRIBUTION,
       data_note: DATA_NOTE,
@@ -580,7 +589,8 @@ export const searchStopsTool = tool('ukcrime_search_stops', {
     const notes: string[] = [];
     if (window.defaulted) notes.push(monthDefaultedNote(month, window.from));
     if (skipped.length > 0) {
-      const names = await forceNames(named, service, ctx, budget);
+      const names = await forceNames(named, service, ctx, run.lookupBudget ?? budget);
+      ctx.signal.throwIfAborted();
       for (const { forceId, months: missed } of skipped) {
         notes.push(
           `${inline(names.get(forceId) ?? forceId)} has not published stop and search data for ${missed.join(', ')} to data.police.uk; call ukcrime_list_reference with topic 'availability' and force '${inline(forceId)}' for the months it has.`,
@@ -621,6 +631,7 @@ export const searchStopsTool = tool('ukcrime_search_stops', {
       const several = matchedStreetsNote(matched, (stop) => stop.location);
       if (several) notes.push(several);
     }
+    const locations = locationTally(matched, (stop) => stop.location, input.locations_limit, notes);
     const paging = pagingNote('stops', input.offset, page, total);
     if (paging) notes.push(paging);
     if (notes.length > 0) ctx.enrich.notice(notes.join(' '));
@@ -645,6 +656,7 @@ export const searchStopsTool = tool('ukcrime_search_stops', {
           }
         : {}),
       ...stopBreakdowns(matched),
+      ...locations,
       stops: [...page.rows],
       ...(page.nextOffset !== undefined ? { next_offset: page.nextOffset } : {}),
     };
@@ -688,6 +700,7 @@ export const searchStopsTool = tool('ukcrime_search_stops', {
       lines.push(...renderBreakdown(BREAKDOWN_TITLES[field], breakdowns[field]));
     }
 
+    lines.push(...renderLocations('Stops', result));
     lines.push('', `### Stops on this page (${result.stops.length})`);
     if (result.stops.length === 0) lines.push('', '_None._');
     else lines.push('');

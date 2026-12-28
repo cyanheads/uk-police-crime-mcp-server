@@ -685,7 +685,7 @@ describe('ukcrime_get_crime_outcomes', () => {
         {
           reason: 'rate_limited',
           retryable: true,
-          retryAfter: '60',
+          retryAfter: 60,
           recovery: { hint: 'data.police.uk is rate-limiting this server; call again in 60 s.' },
         },
         'data.police.uk rate-limited the lookup; call again in 60 s.',

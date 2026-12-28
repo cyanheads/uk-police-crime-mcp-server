@@ -679,9 +679,11 @@ describe('ukcrime_search_outcomes', () => {
       'by_outcome',
       'cap',
       'data_note',
+      'locations_total',
       'month',
       'outcomes',
       'shown',
+      'top_locations',
       'total',
       'truncated',
       'unfiltered_total',
@@ -725,12 +727,16 @@ describe('ukcrime_search_outcomes', () => {
     it.each<[string, Record<string, unknown>]>([
       ['neither filter', {}],
       ['both filters (no request added)', { outcome: 'cautioned', street_name_contains: 'granby' }],
-    ])('sends the same three requests with %s', async (_name, filters) => {
+    ])('sends the same seven requests with %s', async (_name, filters) => {
       pointRoutes(withCautions());
       await callRaw({ ...POINT, month: '2026-07', ...filters });
       expect(h.upstream.calls.map((c) => `${c.method} ${c.path} ${c.query}`).sort()).toEqual([
         'GET /crimes-street-dates ',
+        'GET /locate-neighbourhood q=52.615527%2C-1.130000',
+        'GET /locate-neighbourhood q=52.629998%2C-1.106155',
+        'GET /locate-neighbourhood q=52.629998%2C-1.153845',
         'GET /locate-neighbourhood q=52.630000%2C-1.130000',
+        'GET /locate-neighbourhood q=52.644473%2C-1.130000',
         'GET /outcomes-at-location lat=52.630000&lng=-1.130000&date=2026-07',
       ]);
     });
@@ -835,9 +841,9 @@ describe('ukcrime_search_outcomes', () => {
       );
     });
 
-    it('caps a filtered page at 200 and numbers the paging fragment against the filtered total', async () => {
+    it('pages a filtered set by 200 and numbers the paging fragment against the filtered total', async () => {
       pointRoutes(manyOutcomes(700));
-      const input = { ...POINT, month: '2026-07', outcome: 'Under investigation', limit: 500 };
+      const input = { ...POINT, month: '2026-07', outcome: 'Under /– investigation', limit: 200 };
       const first = data(await call(input));
       expect([first.total, first.unfiltered_total]).toEqual([234, 700]);
       expect([first.cap, first.shown, first.truncated, first.next_offset]).toEqual([
@@ -1094,6 +1100,8 @@ describe('ukcrime_search_outcomes', () => {
             unfiltered_total: 3,
             by_outcome: [],
             by_crime_month: [],
+            locations_total: 0,
+            top_locations: [],
             outcomes: [],
             ...extra,
           }) ?? []
@@ -1142,7 +1150,7 @@ describe('ukcrime_search_outcomes', () => {
       expect(error.code).toBe(JsonRpcErrorCode.ValidationError);
       expect(error.data.reason).toBe('month_out_of_range');
       expect(error.message).toBe(
-        '2023-08 is before 2023-09, the earliest month data.police.uk still serves.',
+        "2023-08 is before 2023-09, the earliest month the API serves. For force-wide crime history from 2010-12, use ukcrime_search_crimes with area 'force'.",
       );
       expect(h.upstream.count('/outcomes-at-location')).toBe(0);
     });
@@ -1206,22 +1214,26 @@ describe('ukcrime_search_outcomes', () => {
       expect(out.notice).toBe('Showing 5–8 of 15; call again with offset 8 for more.');
     });
 
-    it.each([200, 201, 10000])(
-      'walks 250 outcomes with requested limit %d in applied pages of 200 and 50',
+    it.each([1200, 1201, 10000])(
+      'walks 1250 outcomes with requested limit %d in applied pages of 1200 and 50',
       async (limit) => {
-        pointRoutes(manyOutcomes(250));
-        const first = data(await call({ ...POINT, month: '2026-07', limit }));
-        expect(first.outcomes).toHaveLength(200);
-        expect(first.next_offset).toBe(200);
-        expect(first.shown).toBe(200);
-        expect(first.cap).toBe(200);
+        pointRoutes(manyOutcomes(1250));
+        const result = await call({ ...POINT, month: '2026-07', limit });
+        const first = data(result);
+        expect(first.outcomes).toHaveLength(1200);
+        expect(first.next_offset).toBe(1200);
+        expect(first.shown).toBe(1200);
+        expect(first.cap).toBe(1200);
+        expect(first.truncated).toBe(true);
+        expect(text(result)).toContain('**Page limit:** 1200');
+        expect(text(result)).toContain('**Next offset:** 1200');
         const second = data(
           await call({ ...POINT, month: '2026-07', limit, offset: first.next_offset }),
         );
         expect(second.outcomes).toHaveLength(50);
         expect(second).not.toHaveProperty('next_offset');
         const ids = [...first.outcomes, ...second.outcomes].map((o) => o.crime.id);
-        expect(new Set(ids).size).toBe(250);
+        expect(new Set(ids).size).toBe(1250);
         const keys = [...first.outcomes, ...second.outcomes].map(
           (o) => `${o.crime.month}|${o.crime.id.padStart(12, '0')}`,
         );
@@ -1416,42 +1428,38 @@ describe('ukcrime_search_outcomes', () => {
     });
   });
 
-  describe('coverage facts that start at a month (Gloucestershire outcomes from 2026-02)', () => {
-    const GLOUC_OUTCOMES =
-      'Gloucestershire Constabulary has sent no outcome data to data.police.uk since 2026-02';
+  describe('synthetic Derbyshire outcome gap in 2026-02', () => {
+    const DERBY_OUTCOMES =
+      'derbyshire has not published outcomes data for 2026-02 in the police archive.';
     const zeroIn = (month: string) =>
       `No outcomes published here for ${month}; try another month or a wider area.`;
 
     describe('a located single force (point)', () => {
-      const inGloucestershire = () =>
-        pointRoutes([], locateBody({ force: 'gloucestershire', neighbourhood: 'GL1' }));
+      const inDerbyshire = () =>
+        pointRoutes([], locateBody({ force: 'derbyshire', neighbourhood: 'GL1' }));
 
       it('the month before: no note, and the zero line', async () => {
-        inGloucestershire();
+        inDerbyshire();
         const out = data(await call({ ...POINT, month: '2026-01' }));
-        expect(out.area.located_force).toBe('gloucestershire');
+        expect(out.area.located_force).toBe('derbyshire');
         expect(out.notice).toBe(zeroIn('2026-01'));
       });
 
       it('the from-month itself: the dated note alone, on both surfaces', async () => {
-        inGloucestershire();
+        inDerbyshire();
         const result = await call({ ...POINT, month: '2026-02' });
         const out = data(result);
-        expect(out.notice).toBe(
-          coverageNotes('gloucestershire', ['outcomes'], ['2026-02']).join(' '),
-        );
-        expect(out.notice).toContain(GLOUC_OUTCOMES);
+        expect(out.notice).toBe(DERBY_OUTCOMES);
+        expect(out.notice).toContain(DERBY_OUTCOMES);
         expect(out.notice).not.toContain('No outcomes published here');
         expect(text(result)).toContain(`> ${out.notice}`);
       });
 
-      it('a later month with outcomes: the dated note beside them', async () => {
-        pointRoutes(outcomesBody(), locateBody({ force: 'gloucestershire', neighbourhood: 'GL1' }));
+      it('a later month with outcomes has no gap', async () => {
+        pointRoutes(outcomesBody(), locateBody({ force: 'derbyshire', neighbourhood: 'GL1' }));
         const out = data(await call({ ...POINT, month: '2026-08' }));
         expect(out.total).toBeGreaterThan(0);
-        expect(out.notice).toBe(
-          coverageNotes('gloucestershire', ['outcomes'], ['2026-08']).join(' '),
-        );
+        expect(out.notice).toBe(undefined);
       });
     });
 
@@ -1462,9 +1470,9 @@ describe('ukcrime_search_outcomes', () => {
           'GET',
           '/locate-neighbourhood',
           locateBy({
-            [STRADDLE_SAMPLES.centre]: 'gloucestershire',
+            [STRADDLE_SAMPLES.centre]: 'derbyshire',
             [STRADDLE_SAMPLES.north]: north,
-            [STRADDLE_SAMPLES.south]: 'gloucestershire',
+            [STRADDLE_SAMPLES.south]: 'derbyshire',
             [STRADDLE_SAMPLES.east]: north,
           }),
         );
@@ -1474,38 +1482,33 @@ describe('ukcrime_search_outcomes', () => {
       it('the month before: the undated force note and the zero line', async () => {
         located('greater-manchester');
         const out = data(await call({ ...STRADDLE, month: '2026-01' }));
-        expect(out.area.located_forces).toEqual(['gloucestershire', 'greater-manchester']);
+        expect(out.area.located_forces).toEqual(['derbyshire', 'greater-manchester']);
         expect(out.notice).toBe(
           [
             ...coverageNotes('greater-manchester', ['outcomes'], ['2026-01']),
             zeroIn('2026-01'),
           ].join(' '),
         );
-        expect(out.notice).not.toContain(GLOUC_OUTCOMES);
+        expect(out.notice).not.toContain(DERBY_OUTCOMES);
       });
 
       it('the from-month itself: both notes in force-id order, and no zero line', async () => {
         located('greater-manchester');
         const out = data(await call({ ...STRADDLE, month: '2026-02' }));
         expect(out.notice).toBe(
-          [
-            ...coverageNotes('gloucestershire', ['outcomes'], ['2026-02']),
-            ...coverageNotes('greater-manchester', ['outcomes'], ['2026-02']),
-          ].join(' '),
+          [DERBY_OUTCOMES, ...coverageNotes('greater-manchester', ['outcomes'], ['2026-02'])].join(
+            ' ',
+          ),
         );
-        expect(out.notice).toContain(GLOUC_OUTCOMES);
+        expect(out.notice).toContain(DERBY_OUTCOMES);
       });
 
       it('beside a force that publishes: the dated note and the zero line', async () => {
         located('leicestershire');
         const out = data(await call({ ...STRADDLE, month: '2026-02' }));
-        expect(out.area.located_forces).toEqual(['gloucestershire', 'leicestershire']);
-        expect(out.notice).toBe(
-          [...coverageNotes('gloucestershire', ['outcomes'], ['2026-02']), zeroIn('2026-02')].join(
-            ' ',
-          ),
-        );
-        expect(out.notice).toContain(GLOUC_OUTCOMES);
+        expect(out.area.located_forces).toEqual(['derbyshire', 'leicestershire']);
+        expect(out.notice).toBe([DERBY_OUTCOMES, zeroIn('2026-02')].join(' '));
+        expect(out.notice).toContain(DERBY_OUTCOMES);
       });
     });
   });
@@ -1519,7 +1522,7 @@ describe('ukcrime_search_outcomes', () => {
         const facts = coverageNotes(force, ['outcomes'], ['2026-07']);
         expect(facts).toHaveLength(1);
         expect(out.notice).toBe(facts[0]);
-        expect(out.notice).toContain('(data.police.uk known issues, verified 2026-11-25)');
+        expect(out.notice).toContain('(data.police.uk known issues, verified 2026-12-27)');
       },
     );
 
@@ -1527,7 +1530,7 @@ describe('ukcrime_search_outcomes', () => {
       pointRoutes(outcomesBody(), locateBody({ force: 'avon-and-somerset', neighbourhood: 'ZZ1' }));
       const result = await call({ ...POINT, month: '2026-07' });
       const note =
-        'Avon and Somerset Constabulary sends some crimes each month without coordinates, so area searches there undercount its crimes and their outcomes (data.police.uk known issues, verified 2026-11-25).';
+        'Avon and Somerset Constabulary sends some crimes each month without coordinates (since 2015-10), so area searches there undercount its crimes and their outcomes (data.police.uk known issues, verified 2026-12-27).';
       expect(data(result).notice).toBe(note);
       expect(text(result)).toContain(`> ${note}`);
     });
@@ -1906,7 +1909,7 @@ describe('ukcrime_search_outcomes', () => {
       const { ctx, output } = await run({ ...POINT, month: '2026-07' });
       expect(output).toMatchObject({ total: 3 });
       const log = ctx.log as MockContextLogger;
-      expect(log.calls.filter((c) => c.level === 'warning')).toHaveLength(1);
+      expect(log.calls.filter((c) => c.level === 'warning')).toHaveLength(5);
       expect(log.calls.some((c) => c.level === 'error')).toBe(false);
     });
   });
@@ -2318,7 +2321,7 @@ describe('ukcrime_search_outcomes', () => {
       pointRoutes();
       await call({ ...POINT, month: '2026-07' });
       await call({ ...POINT, month: '2026-06' });
-      expect(h.upstream.count('/locate-neighbourhood')).toBe(1);
+      expect(h.upstream.count('/locate-neighbourhood')).toBe(5);
       expect(h.upstream.count('/outcomes-at-location')).toBe(2);
     });
 
@@ -2364,9 +2367,10 @@ describe('ukcrime_search_outcomes', () => {
     it('labels every coordinate pair an anonymised map point', async () => {
       pointRoutes();
       const rendered = text(await call({ ...POINT, month: '2026-07' }));
-      for (const line of rendered.split('\n').filter((l) => /52\.63, -1\.13/.test(l))) {
-        expect(line).toContain('anonymised map point');
-      }
+      expect(rendered).toContain(
+        '| Location id | Street | Outcomes | Anonymised map point |\n|:--|:--|--:|:--|\n| 1000001 | On or near Example Street | 3 | 52.63, -1.13 |',
+      );
+      expect(rendered.match(/anonymised map point 52\.63, -1\.13/g)).toHaveLength(3);
     });
 
     it('renders the category line when filtered, the next offset, and the none markers on an empty page', async () => {
@@ -2376,7 +2380,8 @@ describe('ukcrime_search_outcomes', () => {
       expect(rendered).toContain('**Crime category:** Burglary (burglary)');
       expect(rendered).toContain('**Next offset:** 1');
       const empty = text(await call({ ...POINT, month: '2026-07', category: 'robbery' }));
-      expect(empty.match(/_None\._/g)).toHaveLength(4);
+      expect(empty.match(/_None\._/g)).toHaveLength(5);
+      expect(empty).toContain('0 of 0');
       expect(empty).toContain('### Outcomes on this page (0)');
       expect(empty).not.toContain('**Next offset:**');
     });
@@ -2497,6 +2502,12 @@ describe('ukcrime_search_outcomes', () => {
       const out = data(result);
       expect(out.total).toBe(5);
       const multiRows = out.outcomes.filter((o) => o.crime.id === '132050225');
+      expect(out.locations_total).toBe(2);
+      expect(out.top_locations).toMatchObject([
+        { location_id: '2279347', count: 4 },
+        { location_id: '2279437', count: 1 },
+      ]);
+      expect(out.top_locations.reduce((total, point) => total + point.count, 0)).toBe(5);
       expect(multiRows).toHaveLength(4);
       for (const row of multiRows) {
         expect(row.crime.persistent_id).toBe(BRISTOL_MULTI_OUTCOME_SAME_CRIME_PID);

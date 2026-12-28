@@ -41,9 +41,9 @@ const FORCE_SHAPE =
 
 /**
  * Force id or display name, folded by `foldForce` (lower-cased, `&` as `and`,
- * each run of whitespace, `_` and `-` as one `-`). One pattern serves both
+ * each run of whitespace, underscores and dashes as one `-`). One pattern serves both
  * sides: advertised, it is the raw grammar (letters first and last, joined by
- * whitespace, `&`, `_` or `-`); checked against the folded value, it admits
+ * whitespace, `&`, underscores or dashes); checked against the folded value, it admits
  * exactly `^[a-z]+(-[a-z]+)*$`. The handler matches the value by id or name
  * against the force list.
  */
@@ -51,7 +51,7 @@ export const forceInput = blankAsUnset(
   z
     .string()
     .max(100)
-    .regex(/^\s*[A-Za-z](?:[A-Za-z\s&_-]*[A-Za-z])?\s*$/, FORCE_SHAPE)
+    .regex(/^\s*[A-Za-z](?:[A-Za-z\s&_\u2010-\u2015\u2212-]*[A-Za-z])?\s*$/, FORCE_SHAPE)
     .optional(),
   foldForce,
 );
@@ -107,7 +107,7 @@ export const categoryInput = blankAsUnset(z.string().max(100).optional(), (value
 export const nameContainsInput = blankAsUnset(
   z
     .string()
-    .max(100)
+    .max(100, { abort: true })
     .refine((value) => nameWords(value).length > 0, {
       message: 'Needs a letter or digit; punctuation alone would match every name.',
     })
@@ -123,7 +123,7 @@ export const nameContainsInput = blankAsUnset(
 export const streetNameContainsInput = blankAsUnset(
   z
     .string()
-    .max(100)
+    .max(100, { abort: true })
     .refine((value) => streetWords(value).length > 0, {
       message:
         "Needs a letter or digit besides 'On or near', which every street name starts with and matching drops.",
@@ -197,9 +197,23 @@ export const polygonInput = z.preprocess(
   z.array(PolygonVertex).min(3).max(POLYGON_MAX_VERTICES).optional(),
 );
 
-/** Accepted requested page size; handlers apply the 200-row response cap. */
+/** Requested page size. Each search applies its own response cap. */
 export const limitInput = (defaultLimit: number) =>
   z.number().int().min(1).max(10_000).default(defaultLimit);
 
 /** Rows to skip before the page. */
 export const offsetInput = z.number().int().min(0).default(0);
+
+/** The handler clamps larger requests so it can disclose both counts. */
+export const MAX_LOCATIONS = 4000;
+
+/** Map points are selected independently of the row page. */
+export const locationsLimitInput = z
+  .number()
+  .int()
+  .min(1)
+  .default(10)
+  .meta({ maximum: undefined })
+  .describe(
+    'Busiest anonymised map points to show across all matches, excluding unplaced records. Default 10. Increase to see more points, up to 4,000. Larger requests return at most 4,000 with a notice.',
+  );
