@@ -32,6 +32,7 @@ import type {
   Station,
   StopRecord,
 } from './types.js';
+import { webUrl } from './web-url.js';
 
 type RawCrime = z.output<typeof RawCrimes>[number];
 type RawLocation = NonNullable<RawCrime['location']>;
@@ -45,18 +46,6 @@ export function toCoordinate(value: string | null | undefined): number | undefin
 /** `value` when it is a non-blank string, otherwise `undefined`. */
 const present = (value: string | null | undefined): string | undefined =>
   value?.trim() ? value : undefined;
-
-/**
- * An upstream URL, trimmed, when it parses as an absolute `http:` or `https:`
- * URL; otherwise `undefined`, so a `javascript:`, `data:`, relative or
- * scheme-less value never reaches a `url` field a client could open.
- */
-export function webUrl(value: string | null | undefined): string | undefined {
-  const trimmed = value?.trim();
-  if (!trimmed) return;
-  const protocol = URL.parse(trimmed)?.protocol;
-  return protocol === 'http:' || protocol === 'https:' ? trimmed : undefined;
-}
 
 /** Longest HTML field converted, in UTF-16 code units; a longer one is cut there. */
 const MAX_HTML_FIELD = 65_536;

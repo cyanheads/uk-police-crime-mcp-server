@@ -9,7 +9,19 @@
 
 import { describe, expect, it } from 'vitest';
 import { NAMED_ENTITIES } from '@/services/police-api/html-entities.js';
-import { htmlToText } from '@/services/police-api/html-to-text.js';
+import { decodePlainText, htmlToText } from '@/services/police-api/html-to-text.js';
+
+describe('plain text character references', () => {
+  it.each([
+    ['AT&T &amp;amp; Mar&#xED;a', 'AT&T & María'],
+    ['&ocir&#99;; &amp;ocirc&semi;', 'ô ô'],
+    ['&amp;Eacute; &amp;Amp; &amp;#x202e;', 'É &Amp; &#x202e;'],
+    ['&not-a-name; &constructor; &#zz; &amp;#0;', '&not-a-name; &constructor; &#zz; &#0;'],
+    ['A & B <b>literal</b>', 'A & B <b>literal</b>'],
+  ])('decodes %s without interpreting markup', (source, expected) => {
+    expect(decodePlainText(source)).toBe(expected);
+  });
+});
 
 describe('htmlToText', () => {
   describe('absent and empty input', () => {
@@ -75,7 +87,7 @@ describe('htmlToText', () => {
         htmlToText(
           '<p>Call <strong>101</strong> or <a href="https://example.test/x">visit</a>.</p>',
         ),
-      ).toBe('Call 101 or visit.');
+      ).toBe('Call 101 or visit (https://example.test/x).');
     });
 
     it('drops attributes with the tag, including ones containing quotes', () => {
@@ -83,7 +95,7 @@ describe('htmlToText', () => {
     });
 
     it.each([
-      ['double-quoted', '<a href="https://example.test/?a=1>2">link</a>'],
+      ['double-quoted', '<a title="a=1>2">link</a>'],
       ['single-quoted', "<a title='1 > 0' href=x>link</a>"],
       ['spaced around =', '<a href = "x>y" >link</a>'],
     ])('drops a tag whose %s attribute value contains ">"', (_name, html) => {
@@ -122,6 +134,41 @@ describe('htmlToText', () => {
 
     it('trims leading and trailing blank lines', () => {
       expect(htmlToText('<p></p><p>body</p><p></p>')).toBe('body');
+    });
+  });
+
+  describe('anchor labels', () => {
+    it.each([
+      [
+        '<a HREF = "https://example.test/?a=1>2"><b>book</b> now</a>',
+        'book now (https://example.test/?a=1>2)',
+      ],
+      [
+        "<A data-href='wrong' title=' href=wrong' href='http://example.test/news?a=1&amp;b=2'>A &amp; B</A>",
+        'A & B (http://example.test/news?a=1&b=2)',
+      ],
+      [
+        '<a href=https://example.test/Case>example.test/case</a>',
+        'example.test/case (https://example.test/Case)',
+      ],
+      [
+        '<a href="https://example.test/a">A</a>, <a href="https://example.test/b">B</a>',
+        'A (https://example.test/a), B (https://example.test/b)',
+      ],
+    ])('retains the destination in %s', (html, expected) => {
+      expect(htmlToText(html)).toBe(expected);
+    });
+
+    it.each([
+      ['<a href="https://example.test/">example.test</a>', 'example.test'],
+      ['<a href="https://www.example.test/X">http://example.test/X/</a>', 'http://example.test/X/'],
+      ['<a href="https://example.test/"> <b> </b></a>', undefined],
+      ['<a href="mailto:demo@example.test">email</a>', 'email'],
+      ['<a data-href="https://example.test" title="href=oops" href="/news">news</a>', 'news'],
+      ['<a href="javascript:example()">text</a>', 'text'],
+      ['<a title="link">text</a>', 'text'],
+    ])('keeps only the visible label for %s', (html, expected) => {
+      expect(htmlToText(html)).toBe(expected);
     });
   });
 
@@ -208,13 +255,54 @@ describe('htmlToText', () => {
     /** Room for a super-linear regression, seconds a sample, to fail on its numbers rather than on the clock. */
     const REGRESSION_TIMEOUT_MS = 60_000;
 
-    /** CPU milliseconds this thread spends converting `html`. */
-    const cpuMs = (html: string): number => {
+    /** Average over a batch so even an early exit registers on a microsecond clock. */
+    const cpuMs = (
+      html: string,
+      convert: (value: string) => unknown = htmlToText,
+      calls = 8,
+    ): number => {
       const start = process.threadCpuUsage();
-      htmlToText(html);
+      for (let i = 0; i < calls; i++) convert(html);
       const spent = process.threadCpuUsage(start);
-      return (spent.user + spent.system) / 1000;
+      return (spent.user + spent.system) / (1000 * calls);
     };
+
+    it.each([
+      ['repeated encoding', decodePlainText, (n: number) => `&${'amp;'.repeat(n / 4)}ocirc;`],
+      [
+        'anchor attributes',
+        htmlToText,
+        (n: number) => `<a ${'x="a" '.repeat(n / 6)}href="https://example.test">a</a>`,
+      ],
+      [
+        'line ending',
+        htmlToText,
+        (n: number) => `<a href="https://example.test">${'a'.repeat(n)}\nb</a>`,
+      ],
+      [
+        'line breaks',
+        htmlToText,
+        (n: number) => `<a href="https://example.test">${'  \r\n'.repeat(n / 4)}</a>`,
+      ],
+    ] as const)(
+      'bounds %s across a 64-fold span',
+      (_name, convert, make) => {
+        const small = make(5000);
+        convert(small);
+        for (let size = 10000; size <= 320000; size *= 2) {
+          const input = make(size);
+          let growth = Infinity;
+          for (let sample = 0; sample < 4; sample++) {
+            const baseline = cpuMs(small, convert);
+            const elapsed = cpuMs(input, convert, 1);
+            expect(elapsed).toBeLessThan(250);
+            growth = Math.min(growth, elapsed / baseline);
+          }
+          expect(growth).toBeLessThan(256);
+        }
+      },
+      0,
+    );
 
     it.each([
       ['<script>', '<script>', ''],
@@ -436,7 +524,7 @@ describe('htmlToText', () => {
         htmlToText(
           '<h3>Fly-tipping</h3><p>See <a href="https://example.test/p">the plan</a>&hellip;</p>',
         ),
-      ).toBe('Fly-tipping\nSee the plan…');
+      ).toBe('Fly-tipping\nSee the plan (https://example.test/p)…');
     });
   });
 });

@@ -8,6 +8,10 @@
  */
 
 import { z } from '@cyanheads/mcp-ts-core';
+import { decodePlainText } from './html-to-text.js';
+
+/** Only plain force-authored text. Identifiers are opaque and HTML is decoded during rendering. */
+const PlainText = z.string().transform(decodePlainText);
 
 /** Ids arrive as strings; a numeric id is read as its digits. */
 const RawId = z.union([z.string(), z.number()]).transform(String);
@@ -27,18 +31,18 @@ export const RawStreetDates = z.tuple([RawStreetDate], RawStreetDate);
 export const RawCategories = z.array(z.object({ url: z.string(), name: z.string() }));
 
 /** `/forces`. */
-export const RawForces = z.array(z.object({ id: z.string(), name: z.string() }));
+export const RawForces = z.array(z.object({ id: z.string(), name: PlainText }));
 
 /** `/forces/{id}`, reduced to the fields the tools render. */
 export const RawForceDetail = z.object({
   id: z.string(),
-  name: z.string(),
-  url: z.string().nullish(),
-  telephone: z.string().nullish(),
+  name: PlainText,
+  url: PlainText.nullish(),
+  telephone: PlainText.nullish(),
 });
 
 /** `/{force}/neighbourhoods`. */
-export const RawNeighbourhoods = z.array(z.object({ id: RawId, name: z.string() }));
+export const RawNeighbourhoods = z.array(z.object({ id: RawId, name: PlainText }));
 
 /** `/locate-neighbourhood?q=lat,lng`. */
 export const RawLocate = z.object({ force: z.string(), neighbourhood: RawId });
@@ -102,29 +106,36 @@ export const RawCrimeHistory = z.object({
  */
 export const RawNeighbourhoodDetail = z.object({
   id: RawId,
-  name: z.string(),
-  url_force: z.string().nullish(),
+  name: PlainText,
+  url_force: PlainText.nullish(),
   centre: z.object({ latitude: z.string().nullish(), longitude: z.string().nullish() }).nullish(),
   population: z.string().nullish(),
   description: z.string().nullish(),
-  contact_details: z.record(z.string(), z.unknown()).nullish(),
+  contact_details: z
+    .record(
+      z.string(),
+      z
+        .unknown()
+        .transform((value) => (typeof value === 'string' ? decodePlainText(value) : value)),
+    )
+    .nullish(),
   links: z
     .array(
       z.object({
-        title: z.string().nullish(),
-        url: z.string().nullish(),
-        description: z.string().nullish(),
+        title: PlainText.nullish(),
+        url: PlainText.nullish(),
+        description: PlainText.nullish(),
       }),
     )
     .nullish(),
   locations: z
     .array(
       z.object({
-        type: z.string().nullish(),
-        name: z.string().nullish(),
-        description: z.string().nullish(),
-        address: z.string().nullish(),
-        postcode: z.string().nullish(),
+        type: PlainText.nullish(),
+        name: PlainText.nullish(),
+        description: PlainText.nullish(),
+        address: PlainText.nullish(),
+        postcode: PlainText.nullish(),
       }),
     )
     .nullish(),
@@ -145,17 +156,17 @@ export const RawPriorities = z.array(
  * `contact_details` are deliberately not read, so they are never parsed and
  * cannot reach either client surface.
  */
-export const RawPeople = z.array(z.object({ rank: z.string(), name: z.string() }));
+export const RawPeople = z.array(z.object({ rank: PlainText, name: PlainText }));
 
 /** `/{force}/{id}/events` — upcoming events; `description` is HTML. `contact_details` is deliberately not read. */
 export const RawEvents = z.array(
   z.object({
-    title: z.string(),
-    type: z.string().nullish(),
+    title: PlainText,
+    type: PlainText.nullish(),
     start_date: z.string().nullish(),
     end_date: z.string().nullish(),
     description: z.string().nullish(),
-    address: z.string().nullish(),
+    address: PlainText.nullish(),
   }),
 );
 

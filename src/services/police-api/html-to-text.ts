@@ -1,13 +1,14 @@
 /**
  * @fileoverview Converts the HTML fields data.police.uk serves (neighbourhood
  * descriptions, priority issues and actions, event descriptions) to plain text:
- * tags dropped, cell boundaries to spaces, block ends to newlines, entities decoded, invisible characters
+ * web links retained, cell boundaries to spaces, block ends to newlines, entities decoded, invisible characters
  * removed, blank-line runs collapsed, in time linear in the input. The result is
  * what `structuredContent` carries.
  * @module services/police-api/html-to-text
  */
 
 import { NAMED_ENTITIES } from './html-entities.js';
+import { webUrl } from './web-url.js';
 
 /** A comment, or the opening of an element whose content is never text. */
 const NON_TEXT_OPENER = /<!--|<(script|style|template)\b/gi;
@@ -19,15 +20,12 @@ const NON_TEXT_CLOSER = /<\/(script|style|template)\s*>/gi;
  * that value does not close the tag; a tag whose quoted value never closes ends
  * at its first `>`. A run of plain characters is taken whole (`(?=(…))\1` is an
  * atomic group) and the alternatives cannot overlap, so a failed match never
- * backtracks. Applied through {@link replaceTags} only, which keeps a `>` ahead
+ * backtracks. Applied through {@link renderTags} only, which keeps a `>` ahead
  * of every `<` it scans.
  */
 const TAG_REST = String.raw`(?:(?:(?=([^>=]+))\1|=\s*"[^"]*"|=\s*'[^']*'|=(?!\s*["']))*>|[^>]*>)`;
 /** `<br>` (with or without attributes) and the end of every block element become a line break. */
-const BREAK_TAGS = new RegExp(
-  String.raw`<br\b${TAG_REST}|<\/(?:p|li|div|h[1-6]|tr|ul|ol|table|blockquote|section|article)\s*>`,
-  'gi',
-);
+const BREAK_TAG = /^<br\b|^<\/(?:p|li|div|h[1-6]|tr|ul|ol|table|blockquote|section|article)\s*>/i;
 /** A tag: `<` followed by a letter, `/` or `!` — so a bare `a < b` in text survives. */
 const TAGS = new RegExp(String.raw`<\/?[a-z!]${TAG_REST}`, 'gi');
 const ENTITIES = /&(#x[0-9a-f]+|#\d+|[a-z][a-z0-9]*);/gi;
@@ -61,6 +59,39 @@ function decodeEntity(match: string, body: string): string {
   }
   const named = NAMED_ENTITIES.get(body);
   return named === undefined ? match : decodedOr(named, match);
+}
+
+/**
+ * Names and other plain fields can have multiple encoding layers. Reduce a
+ * reference when its semicolon arrives, so another layer can use the decoded
+ * ampersand without scanning the entire string again. Never parse the result
+ * as markup. Unrecognised references stay visible.
+ */
+export function decodePlainText(value: string): string {
+  if (!value.includes('&') || !value.includes(';')) return value;
+  const chars: string[] = [];
+  const starts: number[] = [];
+  for (let char of value) {
+    while (char === ';') {
+      const start = starts.pop();
+      if (start === undefined) break;
+      const body = chars.slice(start + 1).join('');
+      const entity = `&${body};`;
+      const decoded =
+        /^#(?:x[0-9a-f]+|\d+)$/i.test(body) || NAMED_ENTITIES.has(body)
+          ? decodeEntity(entity, body)
+          : entity;
+      if (decoded === entity) {
+        starts.length = 0;
+        break;
+      }
+      chars.length = start;
+      char = decoded;
+    }
+    if (char === '&') starts.push(chars.length);
+    chars.push(char);
+  }
+  return chars.join('');
 }
 
 /**
@@ -98,19 +129,43 @@ function closeOf(html: string, open: RegExpExecArray): number {
   return -1;
 }
 
-/**
- * Replaces `tags` in `text` up to its last `>` only. A tag needs a `>` to close
- * it, so none starts after the last one; leaving that tail unscanned keeps a run
- * of `<` with no `>` after it from costing a scan to the end for each `<`.
- */
-function replaceTags(
-  text: string,
-  tags: RegExp,
-  replacement: string | ((tag: string) => string),
-): string {
-  const end = text.lastIndexOf('>') + 1;
-  const replace = typeof replacement === 'string' ? () => replacement : replacement;
-  return text.slice(0, end).replace(tags, replace) + text.slice(end);
+/** Consume whole attributes so data-href and quoted text cannot supply the destination. */
+function anchorUrl(tag: string): string | undefined {
+  const attribute = /\s+([^\s=/>]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'<>]+)))?/y;
+  attribute.lastIndex = 2;
+  for (let part = attribute.exec(tag); part; part = attribute.exec(tag)) {
+    if (part[1]?.toLowerCase() !== 'href') continue;
+    const value = part[2] ?? part[3] ?? part[4];
+    return webUrl(value?.replace(ENTITIES, decodeEntity));
+  }
+  return undefined;
+}
+
+const address = (text: string) =>
+  text.replace(/^(?:https?:\/\/)?(?:www\.)?/i, '').replace(/\/$/, '');
+
+/** Only scan tags up to the last >. A run of unclosed openers after it is plain text. */
+function renderTags(html: string): string {
+  const text = html.slice(0, html.lastIndexOf('>') + 1);
+  const parts: string[] = [];
+  let from = 0;
+  let link: { url: string; start: number } | undefined;
+  for (const { 0: tag, index } of text.matchAll(TAGS)) {
+    parts.push(html.slice(from, index).replace(ENTITIES, decodeEntity));
+    from = index + tag.length;
+    if (BREAK_TAG.test(tag)) parts.push('\n');
+    else if (/^<\/?t[dh](?=[\s/>])/i.test(tag)) parts.push(' ');
+    else if (/^<a(?=[\s>])/i.test(tag)) {
+      const url = anchorUrl(tag);
+      link = url ? { url, start: parts.length } : undefined;
+    } else if (link && /^<\/a\s*>$/i.test(tag)) {
+      const label = parts.slice(link.start).join('').replace(INVISIBLE, '').trim();
+      if (label && address(label) !== address(link.url)) parts.push(` (${link.url})`);
+      link = undefined;
+    }
+  }
+  parts.push(html.slice(from).replace(ENTITIES, decodeEntity));
+  return parts.join('');
 }
 
 /**
@@ -119,10 +174,7 @@ function replaceTags(
  */
 export function htmlToText(html: string | null | undefined): string | undefined {
   if (html == null) return;
-  const text = replaceTags(replaceTags(dropNonText(html), BREAK_TAGS, '\n'), TAGS, (tag) =>
-    /^<\/?t[dh](?=[\s/>])/i.test(tag) ? ' ' : '',
-  )
-    .replace(ENTITIES, decodeEntity)
+  const text = renderTags(dropNonText(html))
     .replace(/\r\n?|\u{85}/gu, '\n')
     .split('\n')
     .map((line) => line.replace(INVISIBLE, '').replace(/\s+/g, ' ').trim())

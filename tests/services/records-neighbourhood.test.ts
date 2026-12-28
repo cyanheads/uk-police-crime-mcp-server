@@ -49,6 +49,47 @@ const hood = (overrides: Record<string, unknown> = {}) =>
 const priorities = (...records: unknown[]) => normalizePriorities(RawPriorities.parse(records));
 const events = (...records: unknown[]) => normalizeEvents(RawEvents.parse(records));
 
+it('decodes repeated references in plain fields before URL validation, without interpreting tags or ids', () => {
+  const url = 'https://example.test/?q=1&amp;amp;tab=map';
+  expect(
+    hood({
+      id: 'A&amp;B',
+      name: 'B&ocirc;n &amp;amp; C &#38;#x44; &amp;lt;b&amp;gt;',
+      url_force: 'javascript&colon;alert(1)',
+      contact_details: { web: url, other: '&unknown; & plain' },
+      links: [{ title: 'A &amp; B', url, description: 'C &amp;amp; D' }],
+      locations: [{ name: 'Penwerris &amp;amp; Trescobeas', address: 'A &amp; B' }],
+    }),
+  ).toMatchObject({
+    id: 'A&amp;B',
+    name: 'Bôn & C D <b>',
+    contact: [
+      { channel: 'web', value: 'https://example.test/?q=1&tab=map' },
+      { channel: 'other', value: '&unknown; & plain' },
+    ],
+    links: [{ title: 'A & B', url: 'https://example.test/?q=1&tab=map', description: 'C & D' }],
+    stations: [{ name: 'Penwerris & Trescobeas', address: 'A & B' }],
+  });
+  expect(hood({ url_force: 'javascript&colon;alert(1)' })).not.toHaveProperty('url');
+  expect(RawPeople.parse([{ name: 'Example &amp; Officer', rank: 'A&amp;B' }])).toEqual([
+    { name: 'Example & Officer', rank: 'A&B' },
+  ]);
+  expect(
+    events({ title: 'A &amp; B', address: 'St &amp; Rd', description: 'A &amp;amp; B' })[0],
+  ).toMatchObject({ title: 'A & B', address: 'St & Rd', description: 'A &amp; B' });
+});
+
+it('keeps the web destination in each neighbourhood HTML field', () => {
+  const html = '<a href="https://example.test/map">Map</a>';
+  const linked = 'Map (https://example.test/map)';
+  expect(hood({ description: html }).description).toBe(linked);
+  expect(priorities({ issue: html, action: html })[0]).toMatchObject({
+    issue: linked,
+    action: linked,
+  });
+  expect(events({ title: 'Meeting', description: html })[0]?.description).toBe(linked);
+});
+
 it('normalizes separated table cells in each neighbourhood HTML field', () => {
   const html = '<tr><td>Tuesday</td><td><em>18:00</em></td></tr>';
   expect(hood({ description: html }).description).toBe('Tuesday 18:00');
