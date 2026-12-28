@@ -7,7 +7,7 @@
 
 <div align="center">
 
-[![Version](https://img.shields.io/badge/Version-0.3.2-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/uk-police-crime-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.5.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/@cyanheads/uk-police-crime-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/uk-police-crime-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.1.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.4.4-blueviolet.svg?style=flat-square)](https://bun.sh/)
+[![Version](https://img.shields.io/badge/Version-0.3.2-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/uk-police-crime-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.6.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/@cyanheads/uk-police-crime-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/uk-police-crime-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.1.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.5.0-blueviolet.svg?style=flat-square)](https://bun.sh/)
 
 </div>
 
@@ -36,7 +36,7 @@ Street-level crime, police outcomes, and stop and search records from [data.poli
 | Tool | Description |
 |:---|:---|
 | `ukcrime_list_reference` | Decode force ids, crime categories, a force's neighbourhood ids, and which months and forces are published |
-| `ukcrime_search_crimes` | Search the street-level crimes recorded in one month, or a range of up to 12, inside an area, with counts by category and latest outcome |
+| `ukcrime_search_crimes` | Search up to 12 months of crimes in an area or across a force, including historical force totals and counts by district |
 | `ukcrime_search_outcomes` | List the police outcomes data.police.uk published for one month inside an area, for crimes from that month or earlier |
 | `ukcrime_get_crime_outcomes` | Fetch the full outcome history of up to 25 crimes by `persistent_id` |
 | `ukcrime_search_stops` | Search stop and search records for one month, or a range of up to 12, inside an area or across a whole force, with breakdowns and filters |
@@ -47,16 +47,17 @@ Street-level crime, police outcomes, and stop and search records from [data.poli
 ### `ukcrime_list_reference` <sub>tool</sub>
 
 - `topic`: `forces`, `categories`, `availability`, or `neighbourhoods` (needs `force`); `name_contains` filters forces and neighbourhoods by name (words in any order, part of a word included, `&` read as `and`), and `month` narrows `availability` to one row
-- `availability` returns `latest_month`, `earliest_month`, and which forces published stop and search each month; with `force`, the months that force did and did not publish
+- `availability` gives the API window and monthly stop and search publishers. `crime_missing_forces` and `outcomes_missing_forces` show gaps in the [monthly archive](https://data.police.uk/data/archive/) identified by `publication_as_of`. With `force`, check `force_crime_missing_months` and `force_outcomes_missing_months` alongside the stop and search lists. Unchecked months have no missing-force lists.
 - `forces` includes British Transport Police (`btp`) and each force's known coverage `gaps`; typed errors: `force_required`, `unknown_force`, `invalid_filter`
 
 ---
 
 ### `ukcrime_search_crimes` <sub>tool</sub>
 
-- `area`: `point` (`lat`, `lng`; a 1-mile radius), `polygon` (3–2,500 vertices), `location` (`location_id`), `neighbourhood` (`force` + `neighbourhood_id`), or `force_unplaced` (`force`: the crimes it could not place); optional `month` (default: latest published), `month_from` (a range of up to 12 months ending at `month`), and `category` (default: every category)
+- Choose a one-mile `point` (`lat`, `lng`), `polygon` (3–2,500 vertices), `location` (`location_id`), `neighbourhood` (`force` and `neighbourhood_id`), or `force_unplaced` for a force’s crimes without a location. `month` defaults to the latest release. `month_from` starts an inclusive range of up to 12 months. Omit `category` for all crimes.
+- Use `area: "force"` with `force` for a whole force, including unplaced crimes, back to December 2010. Read `by_district` and pass a listed name as `district` to narrow the search. The archive uses census district names, which can include former districts and places outside the force boundary. Its rows lack numeric crime IDs, location IDs and outcome months.
 - `outcome` keeps crimes by latest police outcome name, as `by_outcome` lists it (`(not recorded)` for crimes with none); `street_name_contains` keeps crimes on matching streets (words in any order, part of a word included: `Granby St` finds Granby Street; the notice names the streets when several match; not allowed with `force_unplaced`). Both narrow the counts and the page together, and `unfiltered_total` keeps the count before them
-- Returns `total`, `by_category`, `by_outcome`, up to 10 `top_locations`, and a page of `crimes` with the `persistent_id` that `ukcrime_get_crime_outcomes` takes (plus `persistent_id_shared: true` when two or more distinct crimes in the fetched set share one); `limit` defaults to 25, accepts 1–10,000 and applies at most 200, echoed as `cap`; `next_offset` continues
+- `total`, `by_category` and `by_outcome` cover all matches. `crimes` defaults to 25 rows and returns up to 2,000. Use `persistent_id` when present for outcome history. `persistent_id_shared: true` flags more than one crime sharing that ID in the fetched records.
 - With `month_from`, the totals, breakdowns and `top_locations` cover the range, `by_month` gives each month's total, and rows page across it, oldest month first
 - Failures carry a typed `reason`, such as `month_not_published`, `unknown_category`, or `area_too_large`; a range that cannot be fetched whole in one call fails `range_incomplete` (call again: fetched months stay cached) or `range_too_large`
 
@@ -64,10 +65,10 @@ Street-level crime, police outcomes, and stop and search records from [data.poli
 
 ### `ukcrime_search_outcomes` <sub>tool</sub>
 
-- Same areas as `ukcrime_search_crimes` except `force_unplaced`; `month` selects the outcome data published for that month, and `category` counts only outcomes for crimes in that category
+- Choose `point`, `polygon`, `location` or `neighbourhood`. `month` selects the published outcome data and `category` restricts the underlying crimes.
 - `outcome` keeps outcomes by code (`cautioned`) or name (`Offender given a caution`), and `street_name_contains` by the street of the crime, as on `ukcrime_search_crimes`; they narrow the counts and the page together with `category`
 - Each outcome keeps its own `month`, which can differ from the month searched, and a crime's earlier steps can be missing from the search; `ukcrime_get_crime_outcomes` gives one crime's full sequence
-- Returns `total`, `unfiltered_total`, `by_category` (crime category and count), `by_outcome` (code, name, count), `by_crime_month`, and a page of `outcomes`, each with its crime (plus `crime.persistent_id_shared: true` when two or more distinct crimes in the fetched set share a `persistent_id`); `limit` defaults to 20, accepts 1–10,000 and applies at most 200, echoed as `cap`
+- Returns `total`, `unfiltered_total`, `by_category` (crime category and count), `by_outcome` (code, name, count), `by_crime_month`, and a page of `outcomes`, each with its crime (plus `crime.persistent_id_shared: true` when two or more distinct crimes in the fetched set share a `persistent_id`). `outcomes` defaults to 20 rows and returns up to 1,200.
 - Police outcomes only: court results are not published, and the result says when a force publishes no outcomes
 
 ---
@@ -84,7 +85,7 @@ Street-level crime, police outcomes, and stop and search records from [data.poli
 ### `ukcrime_search_stops` <sub>tool</sub>
 
 - `area`: `point`, `polygon`, `location`, `neighbourhood`, or `force` (every stop the force published, placed or not); optional `month` and `month_from`, as on `ukcrime_search_crimes`; up to 8 `filters` on `type`, `self_defined_ethnicity`, `officer_defined_ethnicity`, `outcome`, `object_of_search`, `legislation`, `age_range`, `gender`, `outcome_linked_to_object_of_search`, or `removal_of_more_than_outer_clothing` (the last two take `'true'`, `'false'` or `'(not recorded)'`; a JSON boolean also works)
-- Returns `total`, `unfiltered_total`, `unplaced`, `force_published` (whether every force found for the area — the one it names, or those located at a point, a polygon's centre and outermost vertices, or a location's map point — published stop and search that month, or every month of a range), a breakdown per filterable field, and a page of `stops`; `limit` defaults to 15, accepts 1–10,000 and applies at most 200, echoed as `cap`
+- Returns `total`, `unfiltered_total`, `unplaced`, publication status (`force_published`), and a breakdown per filterable field. `stops` defaults to 15 rows and returns up to 900.
 - With `month_from`, `by_month` gives each month's total and its own `force_published`, so a month a force skipped reads as a gap, not a drop; the notice lists the months each force skipped
 - Filters narrow breakdowns and page together, in every month of a range: filter one field and read another's breakdown for a cross-tab
 - `street_name_contains` keeps stops on matching streets, as on `ukcrime_search_crimes`; stops with no location never match, so `unplaced` reads 0 under it
@@ -96,7 +97,7 @@ Street-level crime, police outcomes, and stop and search records from [data.poli
 
 - Look up by `lat` + `lng` or by `force` + `neighbourhood_id`; `include` picks `priorities`, `team`, `events` (the default three) and `boundary`
 - Neighbourhood lookups and searches try the exact id first, then retry a unique case-insensitive match from the cached force list after a miss. Ambiguous matches fail with the candidate ids; results echo the canonical spelling.
-- Returns the force, the team's description, contact channels and stations, current priorities, every upcoming event the force published (soonest first), and the boundary as a polygon string the search tools accept
+- Returns the force, the team's description, contact channels and stations, current priorities, every upcoming event the force published (soonest first), and the boundary as a polygon string the search tools accept. Names match with or without accents. Descriptions, priorities and event text keep web addresses behind link labels.
 - Team entries carry only rank and name; biographies and personal contact details are not returned. A point outside coverage returns `found: false` with `guidance`
 
 ## Features
@@ -109,26 +110,28 @@ data.police.uk-specific:
 - Validates locally what the upstream would silently widen: unknown categories, months outside the window, forces matching no id or name (`Leicestershire Police` works as well as `leicestershire`), and area fields the chosen area does not use
 - Omitting `month` searches the latest published month and echoes it; per-force coverage gaps are dated and named in each result's `notice`
 - Failed or timed-out coverage lookups retain search records and disclose that coverage could not be checked, even when no force resolves; unknown coverage never reports `force_published: true`
-- A 12-month trend of crimes or stop and search is one call for most areas: `month_from` fetches the months two at a time and caches each for 15 minutes, so paging and a repeat send no area request; a large area that runs short of time fails `range_incomplete`, and the repeat fetches only the months still missing
+- Crime and stop searches fetch up to two months at a time. Repeat a `range_incomplete` call to reuse cached months, or shorten the range. A category search can reuse the same area’s cached all-crime month without another download.
 - Requests are paced process-wide under data.police.uk's rate limit, with in-flight read coalescing, retries, and in-process caches
 
 Agent-friendly output:
 
 - Every response carries the Open Government Licence attribution; all tools except `ukcrime_list_reference` add a `data_note` on what the records can and cannot say
-- Totals and breakdowns cover every matched record; `limit` / `offset` / `next_offset` page the rows
+- The three searches accept a `limit` of 1–10,000 and echo the applied page size as `cap`. Pass `next_offset` as `offset` to continue. Totals and breakdowns cover all matches.
+- `top_locations` ranks anonymised map points across the filtered result. Compare its length with `locations_total`. Raise `locations_limit` from 10 to at most 4,000 independently of the row page. Unplaced records do not count, and `force_unplaced` omits the map fields.
+- Categories, outcomes and stop filter values match whole values regardless of case and runs of spaces, underscores, dashes or slashes. Force names also accept typographic dashes.
 - Typed failure reasons with a recovery hint, and a `notice` that separates "no data published" from "nothing happened"
 - The `uk-police-crime-guide` skill carries the gates for coverage gaps, month ranges, outcome stages, stop and search breakdowns, and comparing areas; MCP clients read it as the resource `skill://uk-police-crime-guide/SKILL.md`, and it ships in the npm package under `skills/`
 
 ## Known limitations
 
-- Only the latest 36 months are served; longer trends need the bulk archive at data.police.uk, which this server does not read
+- The API covers the latest 36 months. Earlier crimes require `area: "force"`. Categories before May 2013 were broader, and early records can lack persistent IDs and outcomes.
 - A range covers at most 12 months, and `ukcrime_search_outcomes` takes one month at a time: an outcomes month not recently asked for can take data.police.uk 10–53 s to answer
-- Greater Manchester Police publishes no crime, outcome or stop and search data; searches there return only other forces' or British Transport Police records
-- British Transport Police has sent no crime data since 2025-02, and Gloucestershire Constabulary no crime or outcome data since 2026-02; area searches never locate British Transport Police, so a search near a station carries no note for it
-- Northern Ireland has no outcomes and no stop and search, and every crime other than anti-social behaviour carries the placeholder outcome `Under investigation`
+- Greater Manchester’s archive includes crimes through June 2019. A recent area search can still contain records from other forces when Greater Manchester publishes nothing.
+- Area coverage checks sample the centre and four compass points of a circle or the centre and extreme vertices of a polygon. They can miss a boundary and never locate British Transport Police. Check `btp` separately for station coverage.
+- Northern Ireland publishes no outcomes. Its API can show `Under investigation` as a placeholder. Its archive can lack both outcome and district information even on mapped crimes.
 - Court outcomes from June 2019 onward are not published
 - data.police.uk can refuse an area holding more than about 10,000 records, whatever the category, and the point radius is fixed at one mile; dense city centres need polygons smaller than a borough
-- The API reports which forces published stop and search each month, but not which supplied crime data, so a force that skipped a month shows as a thin or empty area; a low or zero count can mean missing data
+- Check `notice` even for nonzero counts. Crime and stop searches report `force_published` by month when known. A missing file differs from a small one. A crime file under half the force’s median size in that archive prompts a warning about possible incomplete coverage. Counts stay unchanged.
 - Many stops carry a blank outcome, reported as `(not recorded)`; stop `datetime` is UTC while months follow UK local time
 
 ## Getting started
@@ -209,7 +212,7 @@ MCP_TRANSPORT_TYPE=http MCP_HTTP_PORT=3010 bun run start:http
 
 ### Prerequisites
 
-- [Bun v1.4.4](https://bun.sh/) or higher (or Node.js v24+).
+- [Bun v1.5.0](https://bun.sh/) or higher (or Node.js v24+).
 - No API key: data.police.uk is open and keyless.
 
 ### Installation
@@ -283,7 +286,7 @@ When on, the server sends a summary to `https://telemetry.cyanheads.com/v1/repor
 | Directory | Purpose |
 |:---|:---|
 | `src/mcp-server/tools` | Tool definitions (`*.tool.ts`) plus the area handling, input vocabulary, and output shapes the search tools share. |
-| `src/services/police-api` | data.police.uk client: request pacer, in-flight coalescing, retries, caches, upstream schemas, record normalization, dated coverage-gaps table. |
+| `src/services/police-api` | API and archive clients, ZIP range reads, CSV parsing, request pacing, caches, record normalization and coverage facts. |
 | `skills/` | The published `uk-police-crime-guide` skill for agents that call the tools, served over MCP and shipped in the npm package. |
 | `tests/` | Unit and integration tests. |
 

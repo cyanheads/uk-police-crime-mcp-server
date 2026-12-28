@@ -1,6 +1,6 @@
 # uk-police-crime-mcp-server - Directory Structure
 
-Generated on: 2026-12-23 18:46:01
+Generated on: 2026-12-28 03:14:03
 
 ```text
 uk-police-crime-mcp-server/
@@ -134,7 +134,6 @@ uk-police-crime-mcp-server/
 │   ├── lint-mcp.ts
 │   ├── lint-packaging.ts
 │   ├── list-skills.ts
-│   ├── prune-musl-packages.ts
 │   ├── release-github.ts
 │   └── tree.ts
 ├── skills/
@@ -152,25 +151,33 @@ uk-police-crime-mcp-server/
 │   │       │   ├── search-outcomes.tool.ts
 │   │       │   └── search-stops.tool.ts
 │   │       ├── area-search.ts
+│   │       ├── crime-window.ts
 │   │       ├── format-helpers.ts
 │   │       ├── name-matcher.ts
+│   │       ├── publication.ts
 │   │       ├── search-output.ts
 │   │       └── shared-schemas.ts
 │   ├── services/
 │   │   └── police-api/
+│   │       ├── archive-crimes.ts
+│   │       ├── archive-zip.ts
+│   │       ├── area-limits.ts
 │   │       ├── area.ts
 │   │       ├── html-entities.ts
 │   │       ├── html-to-text.ts
 │   │       ├── known-gaps.ts
 │   │       ├── lru-cache.ts
 │   │       ├── police-api-service.ts
+│   │       ├── police-archive.ts
 │   │       ├── raw-schemas.ts
 │   │       ├── records.ts
 │   │       ├── single-flight.ts
-│   │       └── types.ts
+│   │       ├── types.ts
+│   │       └── web-url.ts
 │   └── index.ts
 ├── tests/
 │   ├── fixtures/
+│   │   ├── archive.ts
 │   │   ├── police-api-upstream-w3.ts
 │   │   ├── police-api-upstream.ts
 │   │   ├── quote-run-ons.ts
@@ -189,6 +196,7 @@ uk-police-crime-mcp-server/
 │   │   ├── police-api-service.neighbourhood.test.ts
 │   │   ├── police-api-service.reference.test.ts
 │   │   ├── police-api-service.single-flight.test.ts
+│   │   ├── police-archive.test.ts
 │   │   ├── records-neighbourhood.test.ts
 │   │   └── records.test.ts
 │   ├── shared/
@@ -197,9 +205,14 @@ uk-police-crime-mcp-server/
 │   │   └── shared-schemas.test.ts
 │   └── tools/
 │       ├── area-search.test.ts
+│       ├── cached-crime-category.test.ts
 │       ├── find-neighbourhood.tool.test.ts
+│       ├── force-crimes.test.ts
 │       ├── get-crime-outcomes.tool.test.ts
 │       ├── list-reference.tool.test.ts
+│       ├── neighbourhood-text.test.ts
+│       ├── point-sampling.test.ts
+│       ├── publication.test.ts
 │       ├── search-crimes-range.test.ts
 │       ├── search-crimes.tool.test.ts
 │       ├── search-outcomes.tool.test.ts

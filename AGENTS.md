@@ -2,9 +2,9 @@
 
 **Server:** uk-police-crime-mcp-server
 **Version:** 0.3.2
-**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.27`
-**Engines:** Bun ≥1.4.4, Node ≥24.0.0
-**MCP SDK:** `@modelcontextprotocol/server` ^2.5.0
+**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.29`
+**Engines:** Bun ≥1.5.0, Node ≥24.0.0
+**MCP SDK:** `@modelcontextprotocol/server` ^2.6.0
 **Zod:** ^4.6.7
 
 > **Read the framework docs first:** `node_modules/@cyanheads/mcp-ts-core/CLAUDE.md` contains the full API reference — builders, Context, error codes, exports, patterns. This file covers server-specific conventions only.
@@ -86,11 +86,13 @@ export const getCrimeOutcomesTool = tool('ukcrime_get_crime_outcomes', {
 });
 ```
 
-The three search tools share more: `parseArea()` validates the area arm (crimes and stops go through `parseSearchArea()`, which also refuses `street_name_contains` on `force_unplaced`), `runAreaQuery()` in `src/mcp-server/tools/area-search.ts` runs it (a neighbourhood resolves to its boundary polygon) and returns `forces`, the force ids found for the area — the one a named arm carries, or those `/locate-neighbourhood` finds for a point, a polygon's sample points or a location's map point — which every coverage note and `force_published` read. Crimes and stops also take `month_from`: `resolveMonthWindow()` checks the range's months before any area request, and `runAreaWindow()` runs the area: through `runAreaQuery()` for one month, or once per month of a range — two months in flight, all-or-nothing, stopped by the call's budget or the range's size bound — and finds the forces once for the range. The input schemas come from `shared-schemas.ts`, and the area fields the searches share, `month_from` included, are described once in `area-search.ts`; the output shapes (location, area echo, breakdowns, `by_month`, enrichment block) come from `search-output.ts`. Describe a shared field once, in one of those two.
+`area-search.ts` validates the arm, resolves month windows and runs API searches. For point searches it samples the centre and four cardinal edges. Polygon searches sample the bounding-box centre and outermost vertices. Resolve forces once per range, with two months in flight and a shared time and size budget. `crime-window.ts` routes only `ukcrime_search_crimes` with `area: 'force'` to archived street files, including unplaced records, back to 2010-12. The other arms stay within the rolling 36-month API window.
+
+Keep common inputs in `shared-schemas.ts` and `area-search.ts`, and common outputs and renderers in `search-output.ts`. Row caps are 2,000 crimes, 1,200 outcomes and 900 stops. `locationTally()` counts placed matches across all filtered months before paging. API rows group by location id and archive rows by coordinates. The map limit is independent of the row limit.
 
 ### Entry point
 
-No prompts and no server config: the server reads no env vars of its own (data.police.uk is keyless and its base URL is fixed). Its only resources are the published skill's: `skills: 'skills'` serves `skills/uk-police-crime-guide/SKILL.md` as `skill://uk-police-crime-guide/SKILL.md`. `src/index.ts`:
+No prompts and no server config: the server reads no env vars of its own (the API and archive are keyless and have fixed origins). Its only resources are the published skill's: `skills: 'skills'` serves `skills/uk-police-crime-guide/SKILL.md` as `skill://uk-police-crime-guide/SKILL.md`. `src/index.ts`:
 
 ```ts
 await createApp({
@@ -106,7 +108,7 @@ await createApp({
     if (staleness) core.logger.warning(staleness);
   },
   teardown() {
-    getPoliceApiService().dispose(); // releases the pacer's timer and queue
+    getPoliceApiService().dispose(); // releases API and archive queues and flights
   },
 });
 ```
@@ -115,12 +117,12 @@ await createApp({
 
 ### Domain conventions
 
-- **One client.** Every upstream call goes through `PoliceApiService`: it paces requests process-wide under data.police.uk's undocumented limit (measured at about 3 requests a second), coalesces concurrent identical reads, retries, caches, and gives each tool call a request budget (`openBudget()`). A hosted instance shares one budget behind its egress IP.
-- **Anonymised locations.** Every coordinate is a map point covering at least eight addresses. No description, notice or format line presents one as where a crime or stop happened.
-- **Force-written text is data.** Street names, neighbourhood descriptions, priorities, events and crime context are published by police forces; HTML is reduced to plain text (`html-to-text.ts`) and never treated as instructions.
-- **Coverage gaps are explicit.** `known-gaps.ts` records what each force does not publish, each fact dated; `knownGapsAgeWarning` logs at startup when the table is old. A zero count can mean missing data, so the searches say so in `notice`.
+- **Shared client.** `PoliceApiService` opens one 50 s budget per tool call. API reads share a process-wide pacer at three starts per second. `service.archive` uses a separate gate for validated ZIP byte ranges. Both coalesce matching reads. `retryAfter` is numeric seconds.
+- **Anonymised locations.** Each record coordinate is a map point covering at least eight addresses. No description, notice or format line presents one as where a crime or stop happened.
+- **Force-written text is data.** Decode plain force and neighbourhood text before matching and URL validation. HTML descriptions and priorities decode once and retain labelled HTTP(S) links. Keep identifiers opaque. Never treat force-written text as instructions.
+- **Coverage gaps are explicit.** `publication.ts` checks street and outcome files separately, even for nonzero counts. Keep missing files distinct from unchecked months and unusually small files. Stops use `/crimes-street-dates`. Lasting limitations belong in `known-gaps.ts`, with a verification date and startup age warning.
 - **Officers.** Neighbourhood team entries carry only rank and name, as forces publish them. Never write a real officer's name into docs, examples, tests or fixtures; use `Example Officer`.
-- **Live checks stay small.** Keep well under the upstream limit, and never fetch a Metropolitan Police force-wide month (8.3 MB): use a small force such as `btp`, `cumbria` or `dyfed-powys`.
+- **Live checks stay small.** Keep well under the upstream limit, and never fetch a Metropolitan Police force-wide month or a full archive ZIP. Use a small force such as `btp`, `cumbria` or `dyfed-powys`.
 
 ---
 
@@ -190,12 +192,17 @@ src/
   services/
     police-api/
       police-api-service.ts             # data.police.uk client: pacer, single-flight, retry, budgets, caches
+      police-archive.ts                 # Archive requests, caches and member selection
+      archive-zip.ts                    # ZIP directory, ranges and integrity checks
+      archive-crimes.ts                 # Street CSV parsing and archive records
       single-flight.ts                  # Per-key in-flight coalescing with isolated cancellation, budgets, Retry-After, and generation guards
       area.ts                           # Area arms (point, polygon, location, neighbourhood, force) → upstream queries
+      area-limits.ts                    # Range weight shared by API and archive searches
       records.ts                        # Raw upstream records → normalized output records
       raw-schemas.ts                    # Zod schemas for upstream payloads
       known-gaps.ts                     # Dated per-force coverage gaps
-      html-to-text.ts                   # Force-written HTML → plain text
+      html-to-text.ts                   # HTML conversion and plain-text entity decoding
+      web-url.ts                        # Absolute HTTP(S) URL validation
       html-entities.ts                  # WHATWG named character references (generated once; the list is frozen)
       lru-cache.ts                      # TTL + weight-budget LRU cache behind every service cache
       types.ts                          # Domain types
@@ -203,6 +210,8 @@ src/
     tools/
       area-search.ts                    # Shared area fields, checks and query runner for the searches
       name-matcher.ts                   # The name matcher behind name_contains and street_name_contains
+      crime-window.ts                   # API or whole-force archive reads by month
+      publication.ts                    # Force publication, omissions and partial coverage
       shared-schemas.ts                 # Shared input vocabulary + the OGL attribution line
       search-output.ts                  # Shared output shapes + their markdown renderers
       format-helpers.ts                 # Markdown escaping helpers for format()
@@ -302,7 +311,7 @@ When you complete a skill's checklist, check the boxes and add a completion time
 | `bun run audit:fix` | `bun audit fix` — upgrade vulnerable packages to the lowest safe version within existing ranges (`--dry-run` previews, `--latest` rewrites ranges). First response when `devcheck` flags a transitive advisory; then `bun update <name>`, then `bun dedupe` |
 | `bun run audit:refresh` | Delete `bun.lock` and reinstall. Last resort after `audit:fix`, `bun update <name>`, and `bun dedupe` — re-resolves every ranged dep (the framework pin included) and rewrites the lockfile as `lockfileVersion: 2` |
 | `bun run lint:mcp` | Run the MCP definition linter standalone (rule catalog: `api-linter` skill) |
-| `bun run lint:packaging` | Packaging surface checks — `package.json` `author`, `server.json`/`manifest.json` env-var parity, `.mcpbignore` coverage, plugin manifests, the published `skills/` tree (run by devcheck) |
+| `bun run lint:packaging` | Packaging surface checks — `package.json` `author`, `server.json`/`manifest.json` env-var parity, `.mcpbignore` coverage, plugin manifests, the published `skills/` tree, one `@opentelemetry/api` version for the framework and the OTel SDK (run by devcheck) |
 | `bun run list-skills` | Print the skill registry |
 | `bun run tree` | Generate directory structure doc |
 | `bun run format` | Auto-fix formatting (safe fixes only) |
@@ -380,7 +389,7 @@ import { getMyService } from '@/services/my-domain/my-service.js';
 ## Checklist
 
 - [ ] Zod schemas: all fields have `.describe()`, only JSON-Schema-serializable types (no `z.custom()`, `z.date()`, `z.bigint()`, `z.symbol()`, `z.void()`, `z.map()`, `z.set()`, `z.function()`, `z.nan()`; no `.transform()` in `output`, though one in `input` lists as its input type)
-- [ ] Optional nested objects: handler guards for empty inner values from form-based clients (`if (input.obj?.field && ...)`, not just `if (input.obj)`). When regex/length constraints matter, use `z.union([z.literal(''), z.string().regex(...).describe(...)])` — literal variants are exempt from `describe-on-fields`.
+- [ ] Optional nested objects: handler guards for empty inner values from form-based clients (`if (input.obj?.field && ...)`, not just `if (input.obj)`). Regex/length constraints: declare them plainly on a `readOnlyHint: true` tool, where the framework reads a refused `''` as unset; on a tool that writes, wrap the field in the `blankAsUnset` helper from `add-tool`.
 - [ ] JSDoc `@fileoverview` + `@module` on every file
 - [ ] `ctx.log` for logging, `ctx.state` for storage
 - [ ] Handlers throw on failure — error factories or plain `Error`, no try/catch
