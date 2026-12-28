@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.3.3](changelog/0.3.x/0.3.3.md) — 2026-12-27
+
+Search a whole police force by district back to December 2010 and check which forces published crime and outcome data each month.
+
 ## [0.3.2](changelog/0.3.x/0.3.2.md) — 2026-12-23
 
 Coalesce concurrent identical data.police.uk reads, flag crimes sharing a persistent_id, and add opt-in usage reporting on @cyanheads/mcp-ts-core 0.13.27
